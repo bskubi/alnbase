@@ -19,10 +19,11 @@
 -- how the choice gets written down.
 --
 -- Everything downstream follows, because DuckDB resolves a view by name each
--- time it is queried: redefining `site_category` here changes what
--- `site_relation`, `block_summary` and every file under `formats/` see, with no
--- argument passed anywhere. It folds the raw category counts, so a measure
--- with four categories merges exactly as a two-category one does.
+-- time it is queried: redefining `site_all` here changes what `site_relation`,
+-- `block_summary` and every file under `formats/` see, with no argument passed
+-- anywhere. It moves each hit before counting, so it is the same single GROUP
+-- BY as lib/count_sites.sql, and a measure with four categories merges exactly
+-- as a two-category one does.
 --
 -- VARIABLES
 --   merge   the measure to fold, e.g. 'mCG'. Every other measure is left
@@ -48,16 +49,16 @@
 -- positions, not an absolute. The merged row is reported on the plus strand,
 -- which is what every format below expects to see.
 
-CREATE OR REPLACE VIEW site_category AS
-SELECT block,
-       contig,
-       CASE WHEN measure = getvariable('merge') AND strand = '-'
-            THEN refr_pos - coalesce(getvariable('span'), 1)
-            ELSE refr_pos END AS refr_pos,
-       CASE WHEN measure = getvariable('merge')
-            THEN '+' ELSE strand END AS strand,
-       measure,
-       category,
-       sum(n)::BIGINT AS n
-FROM site_stranded
+CREATE OR REPLACE VIEW site_all AS
+SELECT r.block,
+       r.contig,
+       CASE WHEN n.measure = getvariable('merge') AND r.strand = '-'
+            THEN r.refr_pos - coalesce(getvariable('span'), 1)
+            ELSE r.refr_pos END AS refr_pos,
+       CASE WHEN n.measure = getvariable('merge')
+            THEN '+' ELSE r.strand END AS strand,
+       n.relation,
+       count(*) FILTER (WHERE n.in_main)::BIGINT AS num,
+       count(*) FILTER (WHERE n.in_total)::BIGINT AS den
+FROM resolved r JOIN relation_names n USING (name)
 GROUP BY ALL;

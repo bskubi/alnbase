@@ -60,11 +60,18 @@ feature here, because it turns the library's load order into an error message
 instead of a convention. `lib/filters.sql` reads `src` and `measure`, so it
 must be read after the script defines them; `lib/count_sites.sql` reads `resolved`,
 so it comes after that. Reading them in the wrong order names the missing view.
+
+# Query names
+
+A library file names the alnbase queries it reads on a `-- QUERIES` header line,
+and `.read` checks them against the hit tables' manifest before running it (see
+`_check_queries`), so a misspelt query is an error rather than a column of zeros.
 """
 
 from __future__ import annotations
 
 import re
+import warnings
 from pathlib import Path
 
 #: The directory holding the SQL this package ships: `lib/` and `formats/`.
@@ -176,6 +183,53 @@ def run(con, path, *, include=(SQL_DIR,), values=None, trace=None, show=None) ->
     )
 
 
+def _check_queries(con, path: Path) -> None:
+    """Stop before reading a file that names an alnbase query the run never declared.
+
+    A file says which queries it reads on a `-- QUERIES` header line: names, or
+    `FROM <view>` for the `name` column of a view the script defines
+    (`lib/filters.sql` reads them from `measure`). They are checked against the
+    query files recorded in the manifest of the hit tables named by the `hits`
+    variable, because a misspelt name matches no rows and every count built on
+    it is a quiet zero. With no `hits` variable, no readable manifest or no
+    recorded query files there is nothing to check against, and nothing is.
+    """
+    names: list[str] = []
+    for line in _read(path).splitlines():
+        if not line.startswith("--"):
+            break
+        spec = line[2:].strip()
+        if not spec.startswith("QUERIES "):
+            continue
+        spec = spec[len("QUERIES "):].strip()
+        if spec.startswith("FROM "):
+            try:
+                rows = con.execute(f"SELECT DISTINCT name FROM {spec[5:].strip()}").fetchall()
+            except Exception:  # the view is missing: the file itself will say so
+                return
+            names += [n for (n,) in rows if n is not None]
+        else:
+            names += [n.strip() for n in spec.split(",") if n.strip()]
+    hits = con.execute("SELECT getvariable('hits')").fetchone()[0] if names else None
+    if not isinstance(hits, str):
+        return
+    from .manifest import Manifest
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")      # a missing sidecar is not this check's business
+            manifest = Manifest.read(con, hits)
+    except Exception:  # no manifest, or no files: nothing to check against
+        return
+    unknown = manifest.unknown_queries(names)
+    if unknown:
+        raise ScriptError(
+            f"{path.name} reads alnbase queries the run that wrote {hits!r} never "
+            f"declared: {', '.join(unknown)}. It declared: "
+            f"{', '.join(sorted(manifest.query_names))}."
+        )
+
+
 def _run_file(con, path: Path, include, trace, show, stack) -> None:
     """One file, statement by statement, with the include stack for errors."""
     if path in stack:
@@ -205,6 +259,7 @@ def _run_file(con, path: Path, include, trace, show, stack) -> None:
         if trace:
             trace(f".{verb} {target}")
         if verb == "read":
+            _check_queries(con, target)
             _run_file(con, target, include, trace, show, (*stack, path))
         else:
             _run_python(con, target)
@@ -296,7 +351,7 @@ def _run_python(con, path: Path) -> None:
         raise ScriptError(f"{path}: {type(exc).__name__}: {exc}") from exc
 
 
-def expand(path, *, include=(SQL_DIR,), depth=0) -> str:
+def expand(path, *, include=(SQL_DIR,)) -> str:
     """The script with every `.read` substituted, as one block of text.
 
     What `alnbase-agg show` prints. A run is a query, so the query is something
@@ -315,7 +370,7 @@ def expand(path, *, include=(SQL_DIR,), depth=0) -> str:
         verb, argument = directive.groups()
         target = resolve(argument, relative_to=path.parent, include=include)
         if verb == "read":
-            out.append(expand(target, include=include, depth=depth + 1))
+            out.append(expand(target, include=include))
             out.append(f"-- {'-' * 8} back in {path.name} {'-' * 8}")
         else:
             out.append(f"{line}    -- {target}")

@@ -55,6 +55,10 @@ SELECT CASE WHEN count(*) > 0 THEN 'ok'
 FROM relation
 WHERE regexp_matches(relation, '^C[ACGT]{2}$');
 
+-- The level as Python's str() prints a float: '1.0' and '0.5', never '1'.
+CREATE OR REPLACE MACRO py_str(x) AS
+  CASE WHEN x = floor(x) THEN printf('%.1f', x) ELSE printf('%.15g', x) END;
+
 COPY (
   SELECT contig,
          CASE strand WHEN '+' THEN 'C' WHEN '-' THEN 'G' END  AS nucleotide,
@@ -63,11 +67,7 @@ COPY (
               WHEN substr(relation, 3, 1) = 'G' THEN 'CHG'
               ELSE 'CHH' END                                  AS class,
          substr(relation, 1, 2)                                AS dinucleotide,
-         CASE WHEN round_even(sum(num) * 1.0 / sum(den), 2)
-                 = floor(round_even(sum(num) * 1.0 / sum(den), 2))
-              THEN printf('%.1f',  round_even(sum(num) * 1.0 / sum(den), 2))
-              ELSE printf('%.15g', round_even(sum(num) * 1.0 / sum(den), 2))
-         END                                                  AS level,
+         py_str(round_even(sum(num) * 1.0 / sum(den), 2))    AS level,
          sum(num)                                             AS mC,
          sum(den)                                             AS total
   FROM site_relation

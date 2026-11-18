@@ -36,22 +36,20 @@
 -- `read_relation`, which still holds one row per read.
 
 COPY (
+  WITH b AS (SELECT *, relation = getvariable('cg_relation') AS cg,
+                       relation = getvariable('ch_relation') AS ch
+             FROM block_summary)
   SELECT block,
-         sum(den)                                   AS all_calls,
-         sum(sites) FILTER (WHERE relation = getvariable('cg_relation'))  AS cg_cov,
-         printf('%.2f', 100.0
-                * sum(num) FILTER (WHERE relation = getvariable('cg_relation'))
-                / nullif(sum(den) FILTER (WHERE relation = getvariable('cg_relation')), 0))
-                                                    AS cg_pct,
-         sum(sites) FILTER (WHERE relation = getvariable('ch_relation'))  AS ch_cov,
-         printf('%.2f', 100.0
-                * sum(num) FILTER (WHERE relation = getvariable('ch_relation'))
-                / nullif(sum(den) FILTER (WHERE relation = getvariable('ch_relation')), 0))
-                                                    AS ch_pct
-  FROM block_summary
+         sum(den)                                                                 AS all_calls,
+         sum(sites) FILTER (WHERE cg)                                             AS cg_cov,
+         printf('%.2f', 100.0 * sum(num) FILTER (WHERE cg)
+                        / nullif(sum(den) FILTER (WHERE cg), 0))                  AS cg_pct,
+         sum(sites) FILTER (WHERE ch)                                             AS ch_cov,
+         printf('%.2f', 100.0 * sum(num) FILTER (WHERE ch)
+                        / nullif(sum(den) FILTER (WHERE ch), 0))                  AS ch_pct
+  FROM b
   GROUP BY block
-  HAVING coalesce(sum(sites) FILTER (WHERE relation = getvariable('cg_relation')), 0)
-         >= coalesce(getvariable('min_sites'), 0)
+  HAVING coalesce(sum(sites) FILTER (WHERE cg), 0) >= coalesce(getvariable('min_sites'), 0)
   ORDER BY block
 ) TO (getvariable('out')) (FORMAT csv, DELIMITER E'\t', HEADER false);
 -- `nullif(..., 0)` rather than a guard in the WHERE: a block with CG coverage

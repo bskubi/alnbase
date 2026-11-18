@@ -2,6 +2,8 @@
 --
 --     .read lib/filters.sql
 --
+-- QUERIES FROM measure
+--
 -- Read this after your script has defined `src`, `measure` and `relation`,
 -- and before it defines `resolved`. DuckDB binds a macro's tables when a macro is
 -- created, so reading it too early names a view you have not written yet rather
@@ -98,7 +100,7 @@
 -- makes "rejected by nothing" indistinguishable from "judged by nothing".
 
 
--- A mistyped measure, category, relation or comparison is the one mistake here
+-- A mistyped measure, relation or comparison is the one mistake here
 -- that is otherwise silent: a filter naming something nothing declares matches
 -- no rows, rejects nobody and says nothing. It cannot be caught inside a query,
 -- because DuckDB's optimizer prunes an unreferenced `error()` call out of the
@@ -108,8 +110,6 @@
 --     Conversion Error: Could not convert string 'mCG_typo' to UINT8
 DROP TYPE IF EXISTS measure_name;
 CREATE TYPE measure_name AS ENUM (SELECT DISTINCT measure FROM measure);
-DROP TYPE IF EXISTS category_name;
-CREATE TYPE category_name AS ENUM (SELECT DISTINCT category FROM measure);
 DROP TYPE IF EXISTS relation_name;
 CREATE TYPE relation_name AS ENUM (SELECT DISTINCT relation FROM relation);
 DROP TYPE IF EXISTS comparison;
@@ -166,25 +166,41 @@ GROUP BY ALL;
 -- sides together, which is the pair every file format writes and every
 -- proportion is taken over.
 --
--- `coalesce(..., 0)` is load bearing: a read that covered ten CH sites and
--- methylated none of them has a methylation ratio of 0, not no ratio, and a
--- sum over an empty FILTER is NULL rather than zero.
-CREATE OR REPLACE VIEW read_relation AS
-SELECT c.read,
+-- Counted straight from the hits, with the relation joined before the GROUP
+-- BY rather than after it. That makes `relation` a grouping column, so a
+-- query asking for one relation -- every filter does -- can have the
+-- condition pushed down to the join, and only that relation's hits are
+-- grouped. Built on `read_category` instead, a filter on mCH counted every
+-- measure's hits first, and CH twice (it is in mCHG or mCHH and in mCH).
+--
+-- `count(*) FILTER` is never NULL, so a read that covered ten CH sites and
+-- methylated none of them has num 0, not no num.
+--
+-- `relation_names` resolves each query name to its relations and sides once,
+-- a table of a few dozen rows, so each hit costs one join and two booleans
+-- rather than two joins and a list search.
+CREATE OR REPLACE VIEW relation_names AS
+SELECT m.name,
+       m.measure,
        r.relation,
-       coalesce(sum(c.n) FILTER (WHERE list_contains(r.main, c.category)), 0) AS num,
-       coalesce(sum(c.n) FILTER (WHERE list_contains(r.main, c.category)
-                                    OR list_contains(r.other, c.category)), 0) AS den
-FROM read_category c JOIN relation r USING (measure)
+       list_contains(r.main, m.category) AS in_main,
+       list_contains(r.main || r.other, m.category) AS in_total
+FROM measure m JOIN relation r ON r.measure = m.measure;
+
+CREATE OR REPLACE VIEW read_relation AS
+SELECT s.read,
+       n.relation,
+       count(*) FILTER (WHERE n.in_main) AS num,
+       count(*) FILTER (WHERE n.in_total) AS den
+FROM src s JOIN relation_names n USING (name)
 GROUP BY ALL;
 
 CREATE OR REPLACE VIEW block_relation AS
-SELECT c.block,
-       r.relation,
-       coalesce(sum(c.n) FILTER (WHERE list_contains(r.main, c.category)), 0) AS num,
-       coalesce(sum(c.n) FILTER (WHERE list_contains(r.main, c.category)
-                                    OR list_contains(r.other, c.category)), 0) AS den
-FROM block_category c JOIN relation r USING (measure)
+SELECT s.block,
+       n.relation,
+       count(*) FILTER (WHERE n.in_main) AS num,
+       count(*) FILTER (WHERE n.in_total) AS den
+FROM src s JOIN relation_names n USING (name)
 GROUP BY ALL;
 
 
@@ -231,7 +247,7 @@ SELECT s.block,
 FROM src s
 JOIN measure m USING (name)
 JOIN relation r ON r.measure = m.measure
-WHERE list_contains(r.main, m.category) OR list_contains(r.other, m.category)
+WHERE list_contains(r.main || r.other, m.category)
 GROUP BY ALL;
 
 
@@ -245,8 +261,7 @@ GROUP BY ALL;
 --     when it fails         the comparison and the threshold
 --
 -- so "blocks with fewer than 1000 hits" is `block_fails('mCG', 'total', '<',
--- 1000)` and needs no macro of its own. Every filter returns what FAILS it, so
--- filters compose by union and a run reads as one `WHERE ... NOT IN (...)`.
+-- 1000)` and needs no macro of its own.
 --
 -- Below these are the quantities that are not a plain aggregate over one
 -- group's own rows -- a run along the read, a count of reads or of covered
@@ -293,14 +308,9 @@ WITH spec AS (
   SELECT measure, main, other FROM relation
   WHERE relation = rel::relation_name::VARCHAR
 ), calls AS (
-  SELECT DISTINCT
-         s.read,
-         s.refr_pos,
-         list_contains((SELECT main FROM spec), m.category) AS in_main
-  FROM src s JOIN measure m USING (name)
-  WHERE m.measure = (SELECT measure FROM spec)
-    AND (list_contains((SELECT main FROM spec), m.category)
-      OR list_contains((SELECT other FROM spec), m.category))
+  SELECT DISTINCT s.read, s.refr_pos, list_contains(spec.main, m.category) AS in_main
+  FROM src s JOIN measure m USING (name), spec
+  WHERE m.measure = spec.measure AND list_contains(spec.main || spec.other, m.category)
 ), islands AS (
   SELECT read,
          in_main,

@@ -44,9 +44,8 @@ class Contig:
 
     `length` is the header's length, not a FASTA's. That is what lets
     `alnbase_agg.verify.check_contigs` find a mismatched assembly without reading
-    a base. It
-    is 0 when the header declared no length, and a comparison against 0 proves
-    nothing, so callers test for it before using it.
+    a base. It is 0 when the header declared no length, and a comparison against
+    0 proves nothing, so callers test for it before using it.
 
     The other two fields describe the reference the *run itself* read, and both
     are None for a run that read none. `in_reference` says whether that reference

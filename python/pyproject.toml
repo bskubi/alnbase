@@ -27,6 +27,8 @@ dependencies = [
 # What `formats/amethyst_h5.py` needs, and anything else that streams groups
 # rather than writing one table.
 amethyst = ["h5py>=3.8", "numpy>=1.24", "pyarrow>=14"]
+# What `formats/scool.py` needs (cooler brings h5py, numpy and pandas); `merge-scool` needs h5py.
+scool = ["cooler>=0.9"]
 
 [project.scripts]
 alnbase-agg = "alnbase_agg.cli:main"

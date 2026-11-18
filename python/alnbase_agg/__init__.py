@@ -25,7 +25,7 @@ script at all.
 from .manifest import Contig, Manifest, ManifestError  # noqa: F401
 from .script import SQL_DIR, ScriptError, expand, parse_value  # noqa: F401
 from .script import run as run_script  # noqa: F401
-from .stream import NotGrouped, check_sorted, groups  # noqa: F401
+from .stream import NotGrouped, arrow_reader, check_sorted, groups  # noqa: F401
 
 __all__ = [
     "Contig",
@@ -33,6 +33,7 @@ __all__ = [
     "ManifestError",
     "NotGrouped",
     "SQL_DIR",
+    "arrow_reader",
     "ScriptError",
     "check_sorted",
     "expand",

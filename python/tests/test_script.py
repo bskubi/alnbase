@@ -162,3 +162,24 @@ def test_trace_records_what_ran(con, write, tmp_path):
     scriptlib.run(con, path, trace=lines.append)
     assert any(line.startswith(".read ") for line in lines)
     assert any("SELECT 1" in line for line in lines)
+
+
+def test_run_applies_the_duckdb_limits_before_the_script(tmp_path):
+    """--threads, --memory-limit and --temp-dir hold for every statement of the run."""
+    from click.testing import CliRunner
+    from alnbase_agg.cli import main
+
+    script = tmp_path / "limits.sql"
+    script.write_text(
+        "COPY (SELECT current_setting('threads') AS threads,\n"
+        "             current_setting('memory_limit') AS memory_limit,\n"
+        "             current_setting('temp_directory') AS temp_directory)\n"
+        "  TO (getvariable('out')) (HEADER false);\n")
+    out = tmp_path / "limits.csv"
+    result = CliRunner().invoke(main, ["run", "-q", str(script), "-s", f"out={out}", "--threads", "2",
+                                       "--memory-limit", "1GB", "--temp-dir", str(tmp_path / "spill")])
+    assert result.exit_code == 0, result.output
+    threads, memory, temp = out.read_text().strip().split(",")
+    assert threads == "2"
+    assert memory == "953.6 MiB"          # 1GB, as DuckDB reports it
+    assert temp == str(tmp_path / "spill")

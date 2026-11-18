@@ -25,7 +25,7 @@ import h5py
 import numpy as np
 import pyarrow.compute as pc
 
-from alnbase_agg.stream import check_sorted, groups
+from alnbase_agg.stream import arrow_reader, check_sorted, groups
 
 # `amethyst_facet/h5/dataset.py:14-17`, field for field and in that order.
 #
@@ -66,13 +66,14 @@ if out is None or context is None:
 
 check_sorted(con, SQL, ["block"])
 
-# What the view's inner join against `contigs` would drop. Counted from
-# `site_relation` rather than from `amethyst`, which is the join's output and so
-# cannot show what is missing from it.
+# What the view's inner join against `contigs` would drop. Read from `src`'s
+# contig column rather than from `site_relation`: that is a view, so asking it
+# recomputes every read filter and site count, as long as the write itself. A
+# contig whose hits a filter later removes is refused too, which is still a
+# reference that does not match the BAM.
 orphans = con.execute(
-    "SELECT DISTINCT contig FROM site_relation "
-    "WHERE relation = getvariable('relation') "
-    "  AND contig NOT IN (SELECT name FROM contigs) "
+    "SELECT DISTINCT contig FROM src "
+    "WHERE contig NOT IN (SELECT name FROM contigs) "
     "ORDER BY contig LIMIT 5"
 ).fetchall()
 if orphans:
@@ -98,7 +99,7 @@ with h5py.File(out, "a") as h5:
         # what `h5/handles.py:43-56` reads back and decodes.
         h5.create_dataset("metadata/version", data=VERSION)
 
-    for (block,), table in groups(con.execute(SQL).to_arrow_reader(8192), ["block"]):
+    for (block,), table in groups(arrow_reader(con.execute(SQL)), ["block"]):
         longest = pc.max(pc.utf8_length(table.column("chr"))).as_py() or 0
         width = max(CHR_MIN_WIDTH, longest)
         dtype = [(f, f"S{width}" if f == "chr" else k) for f, k in OBSERVATIONS_V2]
@@ -108,13 +109,14 @@ with h5py.File(out, "a") as h5:
             values = table.column(column).to_numpy(zero_copy_only=False)
             rows[column] = values.astype(kind) if column == "chr" else values
 
-        # compression_opts=9 is what premethyst's calls2h5 uses, so a file from
-        # here is the same size as a file from there.
+        # gzip 4, not premethyst's 9: on single-cell CG data level 9 took eight
+        # times as long to compress for a file 6% smaller. Any gzip level reads
+        # back the same way.
         h5.create_dataset(
             f"{context}/{block}/{BASE_LEVEL}",
             data=rows,
             compression="gzip",
-            compression_opts=9,
+            compression_opts=4,
         )
         written += 1
 

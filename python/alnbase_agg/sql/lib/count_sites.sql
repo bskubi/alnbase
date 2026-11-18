@@ -9,12 +9,8 @@
 --
 -- WHAT THIS FILE GIVES BACK
 --
---   site_stranded   one row per (block, contig, position, strand, measure,
---                   category), with a count. One base, on its own strand.
---   site_category   what merging redefines. The same rows, until a script
---                   reads lib/merge_strands.sql.
---   site_all        the same rows pivoted against the declared relations: num
---                   and den per (block, position, strand, relation).
+--   site_all        num and den per (block, contig, position, strand,
+--                   relation). What lib/merge_strands.sql redefines.
 --   site_relation   what the formats read, and what dropping sites redefines.
 --   block_summary   one row per (block, relation): num, den, and the count of
 --                   distinct positions covered.
@@ -36,7 +32,7 @@
 -- A position off by one produces a file that writes cleanly, counts
 -- plausibly, plots with the right shape and is wrong at every base, and
 -- nothing downstream can catch it. So no format file below writes `+ 1`: they
--- call these, and the one arithmetic statement in the whole toolchain is here.
+-- call these, and the one arithmetic statement in the methylation path is here.
 --
 -- alnbase records `coordinate_base = 0` in every hit table's footer, which is
 -- the default, so a run normally sets nothing. `alnbase-agg check` is what
@@ -48,53 +44,32 @@ CREATE OR REPLACE MACRO pos0(p) AS
   p - coalesce(getvariable('coordinate_base'), 0);         -- 0-based inclusive
 
 
--- One row per base per block per category. Long rather than pivoted, because
--- a measure may have any number of categories; the pivot into num and den
--- happens once, in `site_all` below.
+-- What every format reads: one row per base per block per declared relation,
+-- with the numerator and the denominator the ratio names. `den - num` is the
+-- negative count every bed-like format wants.
+--
+-- Counted from the hits in one GROUP BY, with the relation joined first, for
+-- the reason given at `read_relation` in lib/filters.sql: a format asking for
+-- one relation has the condition pushed down, so a CG file never counts the
+-- CH hits. lib/merge_strands.sql redefines this view with the same GROUP BY.
 --
 -- A position whose only reads a filter rejected is absent here entirely,
 -- rather than present with zero counts. An uncovered cytosine is not an
 -- unmethylated cytosine, and every downstream format in this ecosystem is
 -- read that way.
-CREATE OR REPLACE VIEW site_stranded AS
+CREATE OR REPLACE VIEW site_all AS
 SELECT r.block,
        r.contig,
        r.refr_pos,
        r.strand,
-       m.measure,
-       m.category,
-       count(*) AS n
-FROM resolved r JOIN measure m USING (name)
+       n.relation,
+       count(*) FILTER (WHERE n.in_main)::BIGINT AS num,
+       count(*) FILTER (WHERE n.in_total)::BIGINT AS den
+FROM resolved r JOIN relation_names n USING (name)
 GROUP BY ALL;
 
--- The indirection is what lets strand merging be an optional include. A view
--- cannot be redefined in terms of itself, so `merge_strands.sql` needs
--- something underneath to redefine `site_category` from.
-CREATE OR REPLACE VIEW site_category AS SELECT * FROM site_stranded;
-
-
--- What every format reads: one row per position per declared relation, with the
--- numerator and the denominator the ratio names. `den - num` is the negative
--- count every bed-like format wants.
---
--- `coalesce(..., 0)` because a position covered only by the denominator's
--- other category has no numerator rows at all, and a sum over an empty FILTER
--- is NULL. An unmethylated cytosine has num 0, not num NULL.
-CREATE OR REPLACE VIEW site_all AS
-SELECT c.block,
-       c.contig,
-       c.refr_pos,
-       c.strand,
-       r.relation,
-       coalesce(sum(c.n) FILTER (WHERE list_contains(r.main, c.category)), 0)::BIGINT AS num,
-       coalesce(sum(c.n) FILTER (WHERE list_contains(r.main, c.category)
-                                    OR list_contains(r.other, c.category)), 0)::BIGINT AS den
-FROM site_category c JOIN relation r USING (measure)
-GROUP BY ALL;
-
--- The second indirection, and the same trick as `site_category` above: a run
--- that drops sites redefines `site_relation` in terms of `site_all`, and every
--- format follows without being passed anything.
+-- The indirection that lets a run drop sites: it redefines `site_relation` in
+-- terms of `site_all`, and every format follows without being passed anything.
 CREATE OR REPLACE VIEW site_relation AS SELECT * FROM site_all;
 
 -- What identifies one site, for a filter that rejects some. The struct is
@@ -171,27 +146,19 @@ CREATE OR REPLACE MACRO site_fails_blocks(rel, op, n) AS TABLE
 -- Three columns are read and the rest of the line ignored, and the coordinates
 -- are BED's own -- 0-based, half open -- which is why `pos0` appears rather
 -- than a bare comparison.
-CREATE OR REPLACE MACRO bed_regions(path) AS TABLE
-  SELECT * FROM read_csv(path, header = false, delim = E'\t',
-                         columns = {'contig': 'VARCHAR', 'start': 'BIGINT',
-                                    'end': 'BIGINT'},
-                         null_padding = true);
+CREATE OR REPLACE MACRO in_bed(path, contig, pos) AS EXISTS (
+  SELECT 1 FROM read_csv(path, header = false, delim = E'\t',
+                         columns = {'contig': 'VARCHAR', 'start': 'BIGINT', 'end': 'BIGINT'},
+                         null_padding = true) r
+  WHERE r.contig = contig AND pos0(pos) >= r.start AND pos0(pos) < r."end");
 
 CREATE OR REPLACE MACRO site_fails_in_regions(path) AS TABLE
   SELECT site_key(s.block, s.contig, s.refr_pos, s.strand) AS site
-  FROM site_all s
-  WHERE EXISTS (SELECT 1 FROM bed_regions(path) r
-                WHERE r.contig = s.contig
-                  AND pos0(s.refr_pos) >= r.start
-                  AND pos0(s.refr_pos) <  r."end");
+  FROM site_all s WHERE in_bed(path, s.contig, s.refr_pos);
 
 CREATE OR REPLACE MACRO site_fails_outside_regions(path) AS TABLE
   SELECT site_key(s.block, s.contig, s.refr_pos, s.strand) AS site
-  FROM site_all s
-  WHERE NOT EXISTS (SELECT 1 FROM bed_regions(path) r
-                    WHERE r.contig = s.contig
-                      AND pos0(s.refr_pos) >= r.start
-                      AND pos0(s.refr_pos) <  r."end");
+  FROM site_all s WHERE NOT in_bed(path, s.contig, s.refr_pos);
 
 
 -- Every site at a position that fails a test, pooling the evidence across

@@ -3,7 +3,7 @@
 --     SET VARIABLE fai = 'genome.fa.fai';
 --     .read lib/load_contigs.sql
 --
--- Defines `contigs(name, i)`, where `i` is the contig's position in the
+-- Defines `contigs(name, i, length)`, where `i` is the contig's position in the
 -- reference. Any format that has to sort by coordinate across contigs needs
 -- it, because `ORDER BY contig` is lexical and puts chr10 between chr1 and
 -- chr2 -- which an Amethyst H5 or a tabix index will not forgive.
@@ -17,7 +17,7 @@
 --       VALUES ('chr1', 1), ('chr2', 2);
 
 CREATE OR REPLACE VIEW contigs AS
-SELECT name, row_number() OVER () AS i
+SELECT name, row_number() OVER () AS i, length
 FROM read_csv(getvariable('fai'),
               header = false,
               delim = E'\t',

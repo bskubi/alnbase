@@ -1,11 +1,12 @@
 """The `alnbase-agg` command.
 
-Four subcommands, and the first one is most of the tool:
+Five subcommands, and the first one is most of the tool:
 
     alnbase-agg run   script.sql -s hits='calls_*.parquet'   # do it
     alnbase-agg show  script.sql                             # the SQL, expanded
     alnbase-agg lib                                          # where the library is
     alnbase-agg check --hits 'calls_*.parquet' --reference genome.fa
+    alnbase-agg merge-scool all.scool shard_*.scool          # cells from several files
 
 `run` executes a script. `show` prints the same script with every `.read`
 substituted, which is the query a run will actually issue -- something to read
@@ -18,7 +19,6 @@ whether the coordinates are where they claim to be.
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
 import click
@@ -61,9 +61,22 @@ def main() -> None:
               help="Print every directive followed and every statement executed.")
 @click.option("-q", "--quiet", is_flag=True,
               help="Do not print the result of statements that return rows.")
-def run(script: Path, settings, include, db, verbose, quiet) -> None:
+@click.option("--threads", type=click.IntRange(min=1), metavar="N",
+              help="DuckDB threads. Default: every core, which over-commits a machine "
+                   "running several jobs at once.")
+@click.option("--memory-limit", metavar="SIZE",
+              help="DuckDB's memory limit, e.g. 4GB; it spills to --temp-dir beyond it. "
+                   "Default: 80%% of the machine's memory.")
+@click.option("--temp-dir", metavar="DIR",
+              help="Where DuckDB spills. Default: .tmp in the working directory.")
+def run(script: Path, settings, include, db, verbose, quiet, threads, memory_limit, temp_dir) -> None:
     """Execute a run script."""
     con = duckdb.connect(db or ":memory:")
+    # Before the script, so no statement of it runs under the defaults.
+    for name, value in (("threads", threads), ("memory_limit", memory_limit),
+                        ("temp_directory", temp_dir)):
+        if value is not None:
+            con.execute(f"SET {name} = ?", [value])
     # The trace goes to stderr and results to stdout, so a script whose QC
     # queries are the point can be redirected without the trace in the file.
     trace = (lambda line: click.echo(line, err=True)) if verbose else None
@@ -110,6 +123,21 @@ def lib_path(listing) -> None:
             click.echo(path.relative_to(SQL_DIR))
 
 
+@main.command(name="merge-scool")
+@click.argument("out", type=click.Path(dir_okay=False, path_type=Path))
+@click.argument("inputs", nargs=-1, required=True,
+                type=click.Path(exists=True, dir_okay=False, path_type=Path))
+def merge_scool(out, inputs) -> None:
+    """Combine .scool files with identical bins into one, e.g. one written per shard."""
+    from .scool import merge
+
+    try:
+        n = merge(inputs, out)
+    except ValueError as exc:
+        raise SystemExit(f"alnbase-agg: {exc}")
+    click.echo(f"{out}: {n} cells from {len(inputs)} files")
+
+
 @main.command()
 @click.option("--hits", required=True, metavar="GLOB",
               help="The hit tables, e.g. 'calls_*_*.parquet'.")
@@ -151,4 +179,4 @@ def check(hits, reference, sites, strict) -> None:
 
 
 if __name__ == "__main__":  # pragma: no cover
-    sys.exit(main())
+    main()

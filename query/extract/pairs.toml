@@ -1,0 +1,40 @@
+# The aligned ends of every record, for calling Hi-C / 3C contacts (pairs).
+#
+# A contact caller needs, for every record of a read (primary, secondary and supplementary): the
+# contig, the strand, the reference position of the read's 5'-most aligned base, and how many
+# read bases lie before and after the alignment (soft and hard clips included). These two
+# queries hit the first and last aligned base of every mapped record, in walk order. Each hit's
+# read_5p / read_3p count from the sequencer's 5' / 3' ends (hard clips included), so per record:
+#
+#   bases before the alignment = min(read_5p) over its two hits
+#   bases after the alignment  = min(read_3p) over its two hits
+#   5' reference position      = refr_pos of the hit with the smaller read_5p
+#   aligned read span          = read length - both
+#
+# The read's ends come from read_5p, not from walk direction, so this works with every strand
+# file: unconverted.toml walks in reference orientation, bwameth.toml along the conversion
+# strand, and the per-record values are the same. A record with one aligned base hits both.
+#
+# The flank column next to a soft-clipped end is a clip (`:`), not a pad (`_`), so the flank is
+# matched as "pad or clip" (alias `f`); `_N` alone would miss every clipped end. Any
+# --end-context works (the default is fine); only the column beside the aligned base matters.
+# With --insertions emit, an insertion as the first or last aligned column is the hit, and its
+# refr_pos is that of the nearest aligned column 5' of it.
+#
+# Fields a caller needs: -F qname,mapq,is_first_in_template,is_reverse (ref_name is in the
+# default `core`). alnbase writes one row with a null `name` for each record without hits (e.g.
+# unmapped); keep those rows to list every read name, but they are not alignments. When other
+# queries run in the same pass, select these hits by name.
+
+[alias]
+f = "{_:}"            # pad or clip: the flank beside an aligned end
+
+[query.hic_end_first]   # first aligned base in walk order
+read = "fN"
+refr = "~~"
+mark = ".+"
+
+[query.hic_end_last]    # last aligned base in walk order
+read = "Nf"
+refr = "~~"
+mark = "+."

@@ -572,6 +572,25 @@ def test_a_position_is_vetoed_on_pooled_evidence(hits, con):
     assert "site_fails_position('other', 'ratio', '>', 0.5)" in run.sql()
 
 
+def test_a_conjunction_is_vetoed_on_pooled_evidence_too(hits):
+    """at_position(both(a, b)) drops a position only where both pooled tests fail: what it keeps
+    is what either part alone keeps. It used to fail with an AttributeError."""
+    import duckdb
+    other = Measure("other", hit="CHH", miss="THH")
+
+    def kept(test):
+        c = duckdb.connect()
+        run = Run(hits, block="XB")
+        run.drop_sites(test)
+        run.bismark_cov(mCG, out="/dev/null")
+        run.run(c, show=None)
+        return {r[0] for r in c.execute("SELECT refr_pos FROM site_relation").fetchall()}
+
+    a, b = other.ratio.gt(0.5), other.total.ge(2)
+    assert kept(at_position(both(a, b))) == kept(at_position(a)) | kept(at_position(b))
+    assert at_position(both(a, b)).at("site").sql.count("site_fails_position(") == 2
+
+
 def test_both_is_the_other_connective(hits, con):
     """Filters compose by union, which is right. `both` is the conjunction, for
     a reason that is itself a conjunction -- scbs drops a site that is neither

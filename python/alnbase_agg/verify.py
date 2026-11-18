@@ -128,8 +128,6 @@ class Reference:
         if not self.path.exists():
             raise VerifyError(f"no reference FASTA at {self.path}")
         try:
-            # as_raw gives a plain string; sequence_always_upper keeps a
-            # soft-masked (lowercase) repeat from reading as a mismatch.
             self.fasta = Fasta(
                 str(self.path), as_raw=True, sequence_always_upper=True, read_ahead=4096
             )
@@ -139,7 +137,6 @@ class Reference:
                 f"written beside it on first use, so the directory has to be "
                 f"writable, or a .fai has to exist already."
             ) from None
-        # From the index, not from the sequence: no base is read here.
         self.lengths: dict[str, int] = {
             name: len(self.fasta[name]) for name in self.fasta.keys()
         }
@@ -262,9 +259,7 @@ class ContigReport:
 def check_contigs(manifest, reference: Reference) -> ContigReport:
     """Compare the run's `@SQ` contigs with the FASTA index.
 
-    Exact, and free: the manifest records every contig the BAM header declared,
-    with its length, so this settles the "is this even the right genome" question
-    without reading a base. It runs first for that reason -- a sampled base
+    Exact and free (see the module docstring), so it runs first: a sampled base
     mismatch has several possible causes, and this rules the loudest one out.
     """
     lengths = manifest.contig_lengths
@@ -311,9 +306,8 @@ class BaseReport:
         FASTA missing half the assembly report a low match rate, which reads as a
         coordinate bug and is not one.
 
-        Zero checked gives 0.0 rather than raising. A caller that cares tests
-        `checked` -- `ok` does -- and the reporting path wants a number it can
-        print beside an explanation.
+        Zero checked gives 0.0 rather than raising, because the reporting path
+        wants a number it can print beside an explanation; see `ok`.
         """
         return self.matched[shift] / self.checked if self.checked else 0.0
 
@@ -335,9 +329,8 @@ class BaseReport:
         the shift this package intends is 0, and the others exist to name the bug
         rather than to admit it.
 
-        `checked > 0` is part of passing. An empty sample has a match rate of 0.0
-        by `rate`, but the requirement is stated here too, because "nothing was
-        verified" must never read as "everything verified".
+        `checked > 0` is part of passing, because "nothing was verified" must
+        never read as "everything verified".
         """
         return self.checked > 0 and self.rate(0) >= min_match
 
@@ -540,32 +533,33 @@ def sample_bases(
                 report.absent_contigs[chrom] += 1
                 continue
 
-            expected = base.upper()
-            complemented = expected.translate(COMPLEMENT)
-            if report.oriented:
-                wanted = {complemented} if reversed_walk else {expected}
-                if reversed_walk:
-                    report.minus_rows += 1
-            else:
+            # `base` is already one of DNA (filtered in SQL) and the FASTA is
+            # read upper-cased, so the comparisons below need no case folding.
+            complemented = base.translate(COMPLEMENT)
+            if not report.oriented:
                 # No strand column: either orientation is accepted, and the
                 # report says so rather than pretending to the strict check.
-                wanted = {expected, complemented}
+                wanted = {base, complemented}
+            elif reversed_walk:
+                wanted = {complemented}
+                report.minus_rows += 1
+            else:
+                wanted = {base}
 
             written = pos + offset
             hits = {}
             for shift in SHIFTS:
-                found = reference.base(chrom, written + shift)
-                hits[shift] = found
-                if found is not None and found.upper() in wanted:
+                hits[shift] = found = reference.base(chrom, written + shift)
+                if found in wanted:
                     report.matched[shift] += 1
 
             if hits[0] is None:
                 report.out_of_range += 1
                 continue
             report.checked += 1
-            if hits[0].upper() not in wanted and len(report.examples) < 5:
+            if hits[0] not in wanted and len(report.examples) < 5:
                 report.examples.append(
-                    (chrom, written, "/".join(sorted(wanted)), hits[0].upper())
+                    (chrom, written, "/".join(sorted(wanted)), hits[0])
                 )
 
     return report
@@ -598,9 +592,9 @@ def verify_reference(
     case where the user knows the reference is a near relation of the run's.
 
     The positions checked are the ones an aggregation reports, so the shift comes
-    from the same `Manifest.position_sql` the generated SQL uses: checking a
-    number this module worked out for itself would verify this module against
-    itself.
+    from the manifest's declared coordinate base (`Manifest.shift`, which
+    `Manifest.position_sql` also uses): checking a number this module worked out
+    for itself would verify this module against itself.
     """
     reference = Reference(reference_path)
     try:
@@ -609,7 +603,7 @@ def verify_reference(
             _fail(f"{contigs.message()}. {contigs.advice()}", strict)
             # A wrong assembly makes the sampled check meaningless noise, so with
             # the refusal downgraded the sample is skipped rather than reported.
-            return f"{Path(reference_path).name}: contigs do not match the run"
+            return f"{reference.path.name}: contigs do not match the run"
         if contigs.ok:
             logger.info(f"Reference check: {contigs.message()}.")
         else:

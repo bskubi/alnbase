@@ -122,8 +122,7 @@ def literal(value) -> str:
         return "true" if value else "false"
     if isinstance(value, (int, float)):
         return repr(value)
-    text = str(value)
-    return "'" + text.replace("'", "''") + "'"
+    return "'" + str(value).replace("'", "''") + "'"
 
 
 class Fails:
@@ -191,7 +190,15 @@ def at_position(test: "Test") -> "Test":
     blocks happened to cover it. A filter keyed to one block's own row cannot
     reach that, so this one pools the evidence across blocks and strands and
     drops the position everywhere.
+
+    A conjunction is judged the same way, each part pooled at the position:
+    `at_position(both(snp.ratio.gt(0.5), snp.total.ge(3)))` drops a position
+    only where the pooled ratio and the pooled total both fail.
     """
+    if isinstance(test, _Both):
+        # Pooling is per position, so the positions failing every part are the
+        # intersection of the positions failing each.
+        return both(*(at_position(t) for t in test.tests))
     if test.macro is not None:
         raise ScriptError(
             f"at_position() takes a plain quantity test, not {test.label!r}; "
@@ -242,8 +249,7 @@ def listed(path) -> "Test":
     the output of another tool entirely.
 
     One of the few filters that is about no measure, so it is a function here
-    rather than a method. The file is read at query time, so regenerating it
-    and re-running changes the answer without touching the script.
+    rather than a method. Like `in_regions`, the file is read at query time.
     """
     return Test("listed", (literal(path),), levels=("read",), label="listed")
 
@@ -441,10 +447,6 @@ class Relation:
         mCH.ratio.ge(0.4)       premethyst's, whose boundary differs
         mCG.total.lt(3)            too little evidence to judge
         mCH.main.gt(2)             two methylated calls is two too many
-
-    A measure with exactly two categories has one possible relation and
-    declares it under the measure's own name, which is why the common case
-    above never says the word.
     """
 
     def __init__(self, measure: Measure, name: str, main: list, other: list):
@@ -572,20 +574,11 @@ class Quantity:
 
     def _test(self, op: str, threshold) -> "Test":
         _refuse_unsatisfiable(self, op, threshold)
-        if self.macro:
-            args = (literal(self.relation.name), literal(op), literal(threshold))
-            return Test(
-                self.macro, args, relation=self.relation, levels=self.levels,
-                label=f"{self.name} {op} {threshold}",
-            )
-        args = (
-            literal(self.relation.name),
-            literal(self.name),
-            literal(op),
-            literal(threshold),
-        )
+        # A quantity with a macro of its own is named by the macro, not an argument.
+        named = () if self.macro else (literal(self.name),)
+        args = (literal(self.relation.name), *named, literal(op), literal(threshold))
         return Test(
-            None, args, relation=self.relation, levels=self.levels,
+            self.macro, args, relation=self.relation, levels=self.levels,
             label=f"{self.name} {op} {threshold}",
         )
 
@@ -674,8 +667,7 @@ class Test:
                 f"{where}, because that quantity is not defined per {level}"
             )
         macro = f"{level}_fails" + (f"_{self.macro}" if self.macro else "")
-        named = self.relation or self.measure
-        name = named.name if named else ""
+        name = getattr(self.relation or self.measure, "name", "")
         return Fails(
             f"{macro}({', '.join(self.args)})",
             " ".join(p for p in (level, name, self.label) if p),
@@ -708,8 +700,7 @@ class _Both:
                 f"{self.label} is not a {level}-level test; its parts apply to "
                 f"{where}"
             )
-        column = {"read": "read", "block": "block", "site": "site"}[level]
-        parts = [f"SELECT {column} FROM {t.at(level).sql}" for t in self.tests]
+        parts = [f"SELECT {level} FROM {t.at(level).sql}" for t in self.tests]
         return Fails(
             "(" + " INTERSECT ".join(parts) + ")",
             f"{level} {self.label}",
@@ -720,11 +711,8 @@ class _Both:
 
 
 def as_relation(item):
-    """A `Relation` from whatever was passed, or None.
-
-    A `Measure` with two categories is its only relation, which is what lets
-    the common case never mention the word.
-    """
+    """A `Relation` from whatever was passed, or None. A `Measure` stands for
+    its only relation."""
     if isinstance(item, Relation):
         return item
     if isinstance(item, Measure):
@@ -816,10 +804,8 @@ class Run:
         bases.
         """
         self._refuse_if_resolved("where()")
-        if not conditions:
-            return self
-        joined = " OR ".join(conditions)
-        self._where.append(f"({joined})")
+        if conditions:
+            self._where.append(f"({' OR '.join(conditions)})")
         return self
 
     def measures(self, *items) -> "Run":
@@ -875,11 +861,9 @@ class Run:
         """
         if self._has("CREATE OR REPLACE VIEW resolved"):
             return self
-        clauses = []
-        if self._read_filters:
-            clauses.append(_not_in("read", self._read_filters))
-        if self._block_filters:
-            clauses.append(_not_in("block", self._block_filters))
+        clauses = [_not_in(level, kept) for level, kept in
+                   (("read", self._read_filters), ("block", self._block_filters))
+                   if kept]
         body = "\n  AND ".join(clauses)
         where = f"\nWHERE {body}" if body else ""
         self._sql(f"CREATE OR REPLACE VIEW resolved AS\nSELECT * FROM src{where};")
@@ -888,9 +872,7 @@ class Run:
     def report(self) -> "Run":
         """A QC query: reads seen, reads kept, and what each filter rejected.
 
-        Rendered from the filters recorded above rather than written out a
-        second time, which is the point. A hand-written script repeats each
-        filter and its threshold here, and nothing makes the two copies agree.
+        Rendered from the filters recorded above, so the two cannot disagree.
         """
         self.resolve()
         parts = [
@@ -913,11 +895,10 @@ class Run:
         are spellings of it found by `__getattr__`.
 
         A `Measure` anywhere in the arguments is declared into the script and
-        passed on as its name. One given positionally is the `measure`
+        passed on as its name. One given positionally is the `relation`
         variable, which is what every format that takes one calls it.
         """
         self._provided.add(path)
-        values = dict(values)
         for item in args:
             relation = as_relation(item)
             if relation is None:
@@ -1034,10 +1015,8 @@ class Run:
                 f"{type(item).__name__}"
             )
         if item.level != level:
-            verb = {"read": "drop_reads", "block": "drop_blocks",
-                    "site": "drop_sites"}[level]
             raise ScriptError(
-                f"{verb}() was given a {item.level}-level filter ({item.label}); "
+                f"drop_{level}s() was given a {item.level}-level filter ({item.label}); "
                 f"it judges {level}s, and the two never match"
             )
         if item.relation is not None:
@@ -1047,12 +1026,7 @@ class Run:
         return item
 
     def _satisfy(self, path: str) -> None:
-        """Read whatever `path` declares it needs, first and once.
-
-        This is why a chain says nothing about counting sites or loading contig
-        order: the format that needs them says so in its own header, so the
-        line never has to appear in a run that could not do without it.
-        """
+        """Read whatever `path` declares it needs, first and once."""
         for need in _requires(path, self._include):
             if need == "resolved":
                 self.resolve()
@@ -1106,18 +1080,13 @@ class Run:
                 "measure's name is what the script and every output file call "
                 "it, so it has to mean one thing"
             )
-        if existing is None:
-            self._measures[item.name] = item
+        self._measures.setdefault(item.name, item)
         if len(item.categories) == 2:
             self._relations.setdefault(item.name, item.relate())
 
     def _prelude(self) -> list[str]:
-        """`src`, the measure table and the filter library, as text.
-
-        Built when the script is rendered rather than when `source()` is
-        called, so that a `where` or a measure first mentioned halfway down the
-        chain still reaches the top of the script, where the library needs it.
-        """
+        """`src`, the measure table and the filter library, as text, built at
+        render time (see the class docstring)."""
         blocks = []
         if self._hits is None:
             raise ScriptError(
@@ -1128,8 +1097,17 @@ class Run:
             fields = {k: k for k in fields}
         struct = ", ".join(f"{literal(k)}: {v}" for k, v in fields.items())
         source = self._hits.sql if isinstance(self._hits, Var) else literal(self._hits)
+        if not isinstance(self._hits, Var):
+            # Names the hit tables to the query-name check (script._check_queries).
+            blocks.append(f"SET VARIABLE hits = {source};")
         block_key = _block_expression(self._block, self._block_sep)
         clause = "\nWHERE " + "\n  AND ".join(self._where) if self._where else ""
+        if self._where and "lib/hic_pairs.sql" in self._provided:
+            # The contact library reads every alignment's two end hits and the placeholder
+            # rows of records without hits. A hit-level filter is meant for measurement hits
+            # (a base-quality or read-offset cut would delete alignment ends), so they pass.
+            clause = ("\nWHERE name IN ('hic_end_first', 'hic_end_last') OR name IS NULL"
+                      "\n   OR (" + "\n  AND ".join(self._where) + ")")
         aliases = "".join(
             f"       {column} AS {alias},\n" for alias, column in ALIASES.items()
         )
@@ -1156,13 +1134,8 @@ class Run:
         return blocks
 
     def _assign(self, values: dict, *, sticky: bool = True) -> list[str]:
-        """Set these variables, and clear what a previous format call set.
-
-        Clearing is what makes a format call independent of the calls before
-        it. Without it `min_depth`, passed to one output, silently applies to
-        every later output in the script as well -- a hand-written script has
-        no defence against this at all, because a session variable is global
-        and stays set.
+        """Set these variables, and clear what a previous format call set, so
+        that no variable leaks into the next format (see the module docstring).
 
         Only what a *format* set is cleared, which is the part worth knowing.
         A format consumes its variables at once: it reads them, writes a file,
@@ -1184,20 +1157,14 @@ class Run:
 
 
 def _block_expression(block, sep: str) -> str:
-    """The SQL for the block key.
+    """The SQL for the block key: the columns joined, as `source()` explains.
 
-    Several columns are joined rather than made into a struct, because a block
-    is written out: it names a dataset inside an Amethyst H5 and fills the
-    barcode column of a cellInfo file. `concat_ws` skips a NULL rather than
-    poisoning the whole key, which means a row missing one part lands in the
-    block named by the rest; a run that would rather see that fail writes the
-    expression itself, which is always accepted.
+    `concat_ws` skips a NULL rather than poisoning the whole key, which means
+    a row missing one part lands in the block named by the rest; a run that
+    would rather see that fail writes the expression itself, which is always
+    accepted.
     """
-    if block is None:
-        return "'bulk'"
-    if isinstance(block, str):
-        return block
-    columns = list(block)
+    columns = [block] if isinstance(block, str) else list(block or [])
     if not columns:
         return "'bulk'"
     if len(columns) == 1:

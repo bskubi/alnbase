@@ -30,11 +30,8 @@
 -- the Python half refuses to write if this file is ever edited into something
 -- that is not sorted by block.
 --
--- Contigs are ordered by their position in the reference rather than by name,
--- because `ORDER BY chr` is lexical and would put chr10 between chr1 and chr2.
--- Either satisfies Amethyst, which only needs contiguity; reference order is
--- chosen because it is also what every coordinate-sorted format wants, so
--- there is one contig order in the toolchain and not two.
+-- Contigs are in reference order (lib/load_contigs.sql). Amethyst needs only
+-- contiguity, but this keeps one contig order in the toolchain.
 --
 -- v2 DROPPED pct
 -- The v2 dtype is `(chr S10, pos i8, c i8, t i8)` and no Amethyst reader uses
@@ -51,8 +48,5 @@ FROM site_relation s JOIN contigs k ON k.name = s.contig
 WHERE s.relation = getvariable('relation')
   AND s.den > 0
 ORDER BY s.block, k.i, s.refr_pos;
--- The join is an inner join on purpose. A contig in the data that the
--- reference index does not name is a sign that the hit tables and the FASTA
--- are not the same assembly, and dropping it silently would be the worst
--- outcome -- so the Python half counts what the join removed and refuses to
--- write a file that lost anything.
+-- An inner join on purpose: a contig the reference index does not name means a
+-- different assembly, and the Python half refuses to write if the join lost rows.

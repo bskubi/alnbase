@@ -84,7 +84,8 @@ def test_merge_leaves_a_non_palindromic_measure_alone(con, write, hits):
     """Adding two unrelated cytosines together is exactly what must not happen."""
     run(con, write, hits, MERGE)
     before = con.execute(
-        "SELECT count(*) FROM site_stranded WHERE measure = 'mCH'"
+        "SELECT count(DISTINCT (block, contig, refr_pos, strand)) "
+        "FROM resolved JOIN measure USING (name) WHERE measure = 'mCH'"
     ).fetchone()
     after = con.execute(
         "SELECT count(*) FROM site_relation WHERE relation = 'mCH'"
