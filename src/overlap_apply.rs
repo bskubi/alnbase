@@ -26,8 +26,8 @@ use rust_htslib::bam::record::{Aux, Cigar, CigarString};
 use rust_htslib::bam::{CompressionLevel, Header, HeaderView, Read, Record};
 
 use crate::bam_io::{open_reader, open_writer};
-use crate::cli_overlap::{OverlapArgs, StaleTags};
-use crate::overlap::{self, Aln, CigarOp, RecordPlan, Unresolved, Verdict, QUAL_MISSING};
+use crate::cli_overlap::{ContainedMode, OverlapArgs, StaleTags};
+use crate::overlap::{self, Aln, CigarOp, RecordPlan, Verdict, QUAL_MISSING};
 use crate::contig_map::ContigMap;
 use crate::aref::Aref;
 use crate::seq::Seq;
@@ -91,17 +91,11 @@ pub fn run(args: OverlapArgs) -> Result<()> {
         }
     }
 
-    let unresolved: u64 = stats.unresolved.iter().sum();
-    if unresolved > 0 {
+    if stats.inconsistent_length > 0 {
         eprintln!(
-            "{unresolved} of {} templates had a fragment length that could not be \
-             established, and were {}. See the `unresolved` section of the statistics \
-             for the breakdown by cause.",
-            stats.templates,
-            match opts.on_unresolved {
-                Unresolved::Pass => "passed through unmodified",
-                Unresolved::Drop => "discarded",
-            }
+            "{} of {} templates had records that disagreed about a read's length, and were \
+             passed through unmodified.",
+            stats.inconsistent_length, stats.templates
         );
     }
     if let Some(path) = &args.stats {
@@ -145,8 +139,41 @@ struct Orig {
 }
 
 /// Plan one template and return the records to write, in input order.
-fn resolve(group: Vec<Record>, ctx: &Ctx, stats: &mut overlap::Stats) -> Result<Vec<Record>> {
-    let (opts, args) = (ctx.opts, ctx.args);
+///
+/// With `--split-secondary`, a secondary record carrying an SA tag is a piece of a split
+/// read that bwa's -M labelled secondary. It is resolved as the supplementary it is, and
+/// written back as secondary: the flag changes how the overlap is resolved and nothing
+/// else. A temporary tag marks the pieces through resolution, because some records are
+/// dropped or merged on the way.
+fn resolve(mut group: Vec<Record>, ctx: &Ctx, stats: &mut overlap::Stats) -> Result<Vec<Record>> {
+    let marker = ctx.args.tag('2');
+    if ctx.args.split_secondary {
+        for r in group.iter_mut() {
+            if r.is_secondary() && r.aux(b"SA").is_ok() {
+                r.unset_secondary();
+                r.set_supplementary();
+                r.push_aux(&marker, Aux::U8(1))?;
+            }
+        }
+    }
+    let mut written = resolve_records(group, ctx, stats)?;
+    if ctx.args.split_secondary {
+        for r in written.iter_mut() {
+            if r.aux(&marker).is_ok() {
+                r.remove_aux(&marker)?;
+                // A piece promoted to primary stays primary.
+                if r.is_supplementary() {
+                    r.unset_supplementary();
+                    r.set_secondary();
+                }
+            }
+        }
+    }
+    Ok(written)
+}
+
+fn resolve_records(group: Vec<Record>, ctx: &Ctx, stats: &mut overlap::Stats) -> Result<Vec<Record>> {
+    let args = ctx.args;
     // A secondary alignment is the same bases placed elsewhere -- an
     // alternative hypothesis, not a second observation -- so resolving it
     // against the primary is meaningless. Supplementaries do participate.
@@ -155,25 +182,8 @@ fn resolve(group: Vec<Record>, ctx: &Ctx, stats: &mut overlap::Stats) -> Result<
         .collect();
 
     let alns: Vec<Aln> = live.iter().map(|&i| to_aln(i, &group[i])).collect();
-    let out = overlap::plan(&alns, opts);
-
+    let out = overlap::plan(&alns, ctx.opts);
     stats.add(&out);
-
-    if args.report_unresolved {
-        if let Verdict::Unresolved { reason, l } = &out.verdict {
-            let q = String::from_utf8_lossy(group[0].qname()).into_owned();
-            eprintln!("{q}: {} (best fragment length {l:?})", reason.as_str());
-        }
-    }
-
-    // "Discard the template" means discard it: writing unmapped records for a
-    // template nothing could be established about would leave the ambiguity in
-    // the file under a different name.
-    let discard_all = matches!(out.verdict, Verdict::Unresolved { .. })
-        && opts.on_unresolved == Unresolved::Drop;
-    if discard_all {
-        return Ok(Vec::new());
-    }
 
     let n = group.len();
     let mut plan_of: Vec<Option<&RecordPlan>> = vec![None; n];
@@ -199,6 +209,35 @@ fn resolve(group: Vec<Record>, ctx: &Ctx, stats: &mut overlap::Stats) -> Result<
             promoted[e] = Some(i);
         }
     }
+
+    // An end with nothing left (its primary dropped and no survivor to promote) is, under
+    // `--contained flag`, left exactly as aligned and QC-flagged instead: nothing of it moves,
+    // so its SA and mate fields need no rebuilding. Its planned drops and clips are taken back
+    // out of the statistics, which describe what was written.
+    let mut contained = [false; 2];
+    if args.contained == ContainedMode::Flag {
+        for e in 0..2 {
+            if dropped_primary[e].is_some() && promoted[e].is_none() {
+                contained[e] = true;
+                end_moved[e] = false;
+                dropped_primary[e] = None;
+                for i in 0..n {
+                    if end_of(&group[i]) != e {
+                        continue;
+                    }
+                    if let Some(p) = plan_of[i] {
+                        stats.totals.records_dropped -= p.drop as u64;
+                        stats.totals.bases_clipped -= (p.clip_front + p.clip_back) as u64;
+                        stats.totals.bases_hard_clipped -= (p.hard_front as u64) * p.clip_front as u64
+                            + (p.hard_back as u64) * p.clip_back as u64;
+                    }
+                    if !group[i].is_unmapped() {
+                        stats.records_flagged_contained += 1;
+                    }
+                }
+            }
+        }
+    }
     let moved = end_moved[0] || end_moved[1];
 
     let orig: Vec<Orig> = if moved {
@@ -221,7 +260,7 @@ fn resolve(group: Vec<Record>, ctx: &Ctx, stats: &mut overlap::Stats) -> Result<
 
     // The whole read, for an end whose primary has nothing left, gathered
     // before anything is clipped. The survivor's own copy of a base comes
-    // first, since the consensus edited the aligned copy.
+    // first.
     let whole: Vec<Option<(Vec<u8>, Vec<u8>)>> = (0..2)
         .map(|e| {
             let d = dropped_primary[e]?;
@@ -229,18 +268,22 @@ fn resolve(group: Vec<Record>, ctx: &Ctx, stats: &mut overlap::Stats) -> Result<
             let rest = (0..n)
                 .filter(|&i| plan_of[i].is_some() && end_of(&group[i]) == e && !first.contains(&i));
             let order: Vec<usize> = first.iter().copied().chain(rest).collect();
-            whole_read(order.iter().map(|&i| (&group[i], plan_of[i])))
+            whole_read(order.iter().map(|&i| &group[i]))
         })
         .collect();
 
     let mut slots: Vec<Option<Record>> = Vec::with_capacity(n);
-    let mut edits: Vec<Option<usize>> = vec![None; n];
+    let mut flagged = vec![false; n];
     for (i, mut rec) in group.into_iter().enumerate() {
-        if let Some(p) = plan_of[i] {
-            let k = p.clip_front + p.clip_back + p.qual_set.len();
-            if k > 0 || p.drop {
-                edits[i] = Some(k);
+        if contained[end_of(&rec)] {
+            if !rec.is_unmapped() {
+                rec.set_quality_check_failed();
+                flagged[i] = true;
             }
+            slots.push(Some(rec));
+            continue;
+        }
+        if let Some(p) = plan_of[i] {
             if p.drop && rec.is_supplementary() {
                 slots.push(None);
                 continue;
@@ -261,8 +304,6 @@ fn resolve(group: Vec<Record>, ctx: &Ctx, stats: &mut overlap::Stats) -> Result<
         let (Some(d), Some(s)) = (dropped_primary[e], promoted[e]) else { continue };
         let (Some(prim), Some(sup)) = (slots[d].take(), slots[s].take()) else { continue };
         slots[d] = Some(graft(prim, sup, plan_of[s].expect("promoted records are planned"), whole[e].as_ref())?);
-        edits[d] = Some(edits[d].unwrap_or(0) + edits[s].unwrap_or(0));
-        edits[s] = None;
         origin[d] = s;
     }
 
@@ -274,7 +315,14 @@ fn resolve(group: Vec<Record>, ctx: &Ctx, stats: &mut overlap::Stats) -> Result<
     let mut written = Vec::with_capacity(n);
     for (i, slot) in slots.into_iter().enumerate() {
         if let Some(mut rec) = slot {
-            tag(&mut rec, &out.verdict, edits[i], args)?;
+            tag(&mut rec, &out.verdict, args)?;
+            if flagged[i] {
+                // The mate that holds the bases: the other end.
+                let holder = if rec.is_last_in_template() { b'1' } else { b'2' };
+                let t = args.contained_tag();
+                let _ = rec.remove_aux(&t);
+                rec.push_aux(&t, Aux::Char(holder))?;
+            }
             written.push(rec);
         }
     }
@@ -298,35 +346,7 @@ fn to_aln(id: usize, rec: &Record) -> Aln {
         pos: rec.pos(),
         cigar,
         seq,
-        qual: rec.qual().to_vec(),
     }
-}
-
-/// SEQ (ASCII) and QUAL with the plan's base and quality edits applied.
-///
-/// Edits are absolute rather than relative, so applying them twice cannot
-/// compound. Indices are in the record's own SEQ space, before any clip moves
-/// anything, which is the space the planner spoke in. A record stored without
-/// qualities (QUAL `*`) keeps none: one edited byte would make the string
-/// neither `*` nor valid.
-fn edited(rec: &Record, p: Option<&RecordPlan>) -> (Vec<u8>, Vec<u8>) {
-    let mut qual = rec.qual().to_vec();
-    let mut seq = rec.seq().as_bytes();
-    if let Some(p) = p {
-        if qual.first() != Some(&QUAL_MISSING) {
-            for &(i, q) in &p.qual_set {
-                if i < qual.len() {
-                    qual[i] = q.min(93);
-                }
-            }
-        }
-        for &(i, b) in &p.base_set {
-            if i < seq.len() {
-                seq[i] = b.to_char() as u8;
-            }
-        }
-    }
-    (seq, qual)
 }
 
 fn apply(
@@ -336,7 +356,7 @@ fn apply(
     refr: Option<&Aref>,
     contigs: Option<&ContigMap>,
 ) -> Result<()> {
-    let (mut seq, mut qual) = edited(rec, Some(p));
+    let (mut seq, mut qual) = (rec.seq().as_bytes(), rec.qual().to_vec());
     let qname = rec.qname().to_vec();
 
     let clipped = p.clip_front > 0 || p.clip_back > 0;
@@ -442,14 +462,11 @@ fn graft(
 }
 
 /// A read as it came off the sequencer -- ASCII bases and qualities, 5' to 3'
-/// -- assembled from the edited copies its records hold, earlier records
-/// winning. `None` if a base is held by no record, or the records disagree
+/// -- assembled from the copies its records hold, earlier records winning. `None` if a base is held by no record, or the records disagree
 /// about the read's length.
-fn whole_read<'a>(
-    recs: impl Iterator<Item = (&'a Record, Option<&'a RecordPlan>)>,
-) -> Option<(Vec<u8>, Vec<u8>)> {
+fn whole_read<'a>(recs: impl Iterator<Item = &'a Record>) -> Option<(Vec<u8>, Vec<u8>)> {
     let mut bases: Vec<Option<(u8, u8)>> = Vec::new();
-    for (rec, p) in recs {
+    for rec in recs {
         let ops = to_ops(rec);
         let len = overlap::read_length(&ops);
         if bases.is_empty() {
@@ -458,7 +475,7 @@ fn whole_read<'a>(
             return None;
         }
         let (lead, _) = hard_clips(&ops);
-        let (seq, qual) = edited(rec, p);
+        let (seq, qual) = (rec.seq().as_bytes(), rec.qual().to_vec());
         for (q, (&b, &bq)) in seq.iter().zip(&qual).enumerate() {
             let at = q + lead;
             if at >= len {
@@ -893,47 +910,15 @@ fn sync_mates(slots: &mut [Option<Record>]) -> Result<()> {
     Ok(())
 }
 
-/// The tags this step writes about the template it just resolved.
-///
-/// Deliberately outside the `X` namespace: `XM`, `XR` and `XG` are Bismark's
-/// methylation call string and its companions, and this can run upstream of a
-/// methylation caller. Writing a mismatch count into `XM` would not be a
-/// collision so much as a silent replacement of the field such a pipeline
-/// exists to read.
-fn tag(
-    rec: &mut Record,
-    verdict: &Verdict,
-    edits: Option<usize>,
-    args: &OverlapArgs,
-) -> Result<()> {
+/// The length tag, on every record of a template whose mates overlap. An old
+/// value is removed first, so a second run cannot leave a stale one.
+fn tag(rec: &mut Record, verdict: &Verdict, args: &OverlapArgs) -> Result<()> {
     if args.no_tag {
         return Ok(());
     }
-    for c in ['O', 'N', 'S', 'X', 'K', 'V', 'v'] {
-        let _ = rec.remove_aux(&args.tag(c));
-    }
     let _ = rec.remove_aux(&args.length_tag());
-    match verdict {
-        Verdict::NoOverlap { .. } => {
-            rec.push_aux(&args.tag('O'), Aux::I32(0))?;
-        }
-        Verdict::Unresolved { reason, .. } => {
-            rec.push_aux(&args.tag('V'), Aux::String(reason.as_str()))?;
-        }
-        Verdict::Resolved(r) => {
-            rec.push_aux(&args.length_tag(), Aux::I32(r.l as i32))?;
-            rec.push_aux(&args.tag('O'), Aux::I32(r.overlap as i32))?;
-            rec.push_aux(&args.tag('N'), Aux::I32(r.support as i32))?;
-            rec.push_aux(&args.tag('S'), Aux::Float(r.span_frac))?;
-            rec.push_aux(&args.tag('X'), Aux::I32(r.mismatches as i32))?;
-            rec.push_aux(&args.tag('K'), Aux::Char(if r.kept_r1 { b'1' } else { b'2' }))?;
-        }
-    }
-    // An upstream step that silently edits quality strings is unauditable.
-    // When a concordance check disagrees with another caller by a fraction of a
-    // percent, this is how you find out whether this step caused it.
-    if let Some(n) = edits {
-        rec.push_aux(&args.tag('v'), Aux::I32(n as i32))?;
+    if let Verdict::Resolved(r) = verdict {
+        rec.push_aux(&args.length_tag(), Aux::I32(r.l as i32))?;
     }
     Ok(())
 }
@@ -1163,50 +1148,9 @@ mod tests {
         assert_eq!(aln.seq.len(), 10);
         assert_eq!(aln.seq[0], Seq::A);
         assert_eq!(aln.seq[1], Seq::C);
-        assert_eq!(aln.qual.len(), 10);
 
         let r2 = built(b"q", b"ACGT", &[Cigar::Match(4)], 0, LAST_IN_TEMPLATE);
         assert!(!to_aln(0, &r2).is_r1);
-    }
-
-    /// Base and quality edits are absolute SEQ-space assignments, so applying a
-    /// plan twice lands in the same place as applying it once.
-    #[test]
-    fn base_and_qual_edits_are_idempotent() {
-        let a = args(&[]);
-        let plan = RecordPlan {
-            id: 0,
-            qual_set: vec![(1, 0), (3, 12)],
-            base_set: vec![(2, Seq::N)],
-            ..Default::default()
-        };
-
-        let mut rec = built(b"q", b"ACGTACGT", &[Cigar::Match(8)], 0, 0);
-        apply(&mut rec, &plan, &a, None, None).unwrap();
-        let once = (rec.seq().as_bytes(), rec.qual().to_vec());
-        assert_eq!(once.0[2], b'N', "base 2 set to N");
-        assert_eq!(once.1[1], 0);
-        assert_eq!(once.1[3], 12);
-        assert_eq!(once.1[0], 37, "untouched positions keep their quality");
-
-        apply(&mut rec, &plan, &a, None, None).unwrap();
-        assert_eq!((rec.seq().as_bytes(), rec.qual().to_vec()), once, "not idempotent");
-    }
-
-    /// Out-of-range indices are ignored rather than panicking: a hard clip can
-    /// shorten SEQ after the planner chose an index against the original.
-    #[test]
-    fn edits_past_the_end_of_seq_are_ignored() {
-        let a = args(&[]);
-        let plan = RecordPlan {
-            id: 0,
-            qual_set: vec![(99, 0)],
-            base_set: vec![(99, Seq::N)],
-            ..Default::default()
-        };
-        let mut rec = built(b"q", b"ACGT", &[Cigar::Match(4)], 0, 0);
-        apply(&mut rec, &plan, &a, None, None).unwrap();
-        assert_eq!(rec.seq().as_bytes(), b"ACGT");
     }
 
     /// A primary with nothing left is written as SAM describes an unmapped read:
@@ -1389,8 +1333,8 @@ mod tests {
         assert_eq!(aux_int(r1, b"MQ"), Some(60));
     }
 
-    /// Read-through: R1 is kept and R2 has nothing aligned left. R2 becomes an
-    /// unmapped read placed at R1, and R1 learns that its mate is unmapped.
+    /// Read-through: R1 is kept and R2 has nothing aligned left. With `--contained unmap`, R2
+    /// becomes an unmapped read placed at R1, and R1 learns that its mate is unmapped.
     #[test]
     fn an_unmapped_mate_is_placed_beside_its_mate_and_flagged_on_it() {
         let g = genome(2, 300);
@@ -1401,7 +1345,7 @@ mod tests {
         let r1 = rec(b"t", 0, 160, 60, 0x40 | 0x20 | 0x2, &[Cigar::Match(30), Cigar::SoftClip(10)], &r1_seq, (0, 160));
         let r2 = rec(b"t", 0, 160, 60, 0x80 | REVERSE | 0x2, &[Cigar::SoftClip(10), Cigar::Match(30)], &r2_seq, (0, 160));
 
-        let out = resolve_with(&[], vec![r1, r2]);
+        let out = resolve_with(&["--contained", "unmap"], vec![r1, r2]);
         assert_eq!(out.len(), 2, "both ends are still in the file");
         let (r1, r2) = (&out[0], &out[1]);
         assert!(r2.is_unmapped() && !r2.is_reverse() && !r2.is_proper_pair());
@@ -1413,6 +1357,51 @@ mod tests {
         assert_eq!((r1.mtid(), r1.mpos()), (0, 160));
         assert_eq!(string_tag(r1, b"MC").as_deref(), Some("*"));
         assert_eq!((r1.insert_size(), r2.insert_size()), (0, 0));
+    }
+
+
+    /// The same read-through under the default `--contained flag`: R2 keeps its alignment, gets
+    /// the QC-fail flag and `oD:A:1` (mate 1 holds its bases), and the template's mate fields
+    /// still describe two mapped mates.
+    #[test]
+    fn a_contained_mate_is_kept_aligned_and_flagged_qc_fail() {
+        let g = genome(2, 300);
+        let adapter = b"AGATCGGAAG";
+        let r1_seq: Vec<u8> = [&g[160..190], &adapter[..]].concat();
+        let r2_read: Vec<u8> = [revcomp(&g[160..190]), adapter.to_vec()].concat();
+        let r2_seq = revcomp(&r2_read);
+        let r1 = rec(b"t", 0, 160, 60, 0x40 | 0x20 | 0x2, &[Cigar::Match(30), Cigar::SoftClip(10)], &r1_seq, (0, 160));
+        let r2 = rec(b"t", 0, 160, 60, 0x80 | REVERSE | 0x2, &[Cigar::SoftClip(10), Cigar::Match(30)], &r2_seq, (0, 160));
+
+        let out = resolve_with(&[], vec![r1, r2]);
+        assert_eq!(out.len(), 2);
+        let (r1, r2) = (&out[0], &out[1]);
+        assert!(!r1.is_quality_check_failed(), "the kept mate is not flagged");
+        assert!(!r2.is_unmapped() && r2.is_reverse());
+        assert!(r2.is_quality_check_failed());
+        assert_eq!((r2.tid(), r2.pos(), r2.mapq()), (0, 160, 60), "alignment unchanged");
+        assert_eq!(cigar_text(r2), "10S30M");
+        assert_eq!(r2.seq().as_bytes(), r2_seq, "SEQ unchanged");
+        assert!(matches!(r2.aux(b"oD"), Ok(Aux::Char(b'1'))), "mate 1 holds the bases");
+        assert!(r1.aux(b"oD").is_err());
+        assert!(!r1.is_mate_unmapped(), "R1 still sees a mapped mate");
+    }
+
+    /// `--contained-tag` renames the tag; it is written even with `--no-tag`.
+    #[test]
+    fn the_contained_tag_can_be_renamed_and_survives_no_tag() {
+        let g = genome(2, 300);
+        let adapter = b"AGATCGGAAG";
+        let r1_seq: Vec<u8> = [&g[160..190], &adapter[..]].concat();
+        let r2_seq = revcomp(&[revcomp(&g[160..190]), adapter.to_vec()].concat());
+        let r1 = rec(b"t", 0, 160, 60, 0x40 | 0x20 | 0x2, &[Cigar::Match(30), Cigar::SoftClip(10)], &r1_seq, (0, 160));
+        let r2 = rec(b"t", 0, 160, 60, 0x80 | REVERSE | 0x2, &[Cigar::SoftClip(10), Cigar::Match(30)], &r2_seq, (0, 160));
+
+        let out = resolve_with(&["--contained-tag", "ZD", "--no-tag"], vec![r1, r2]);
+        let r2 = &out[1];
+        assert!(r2.is_quality_check_failed());
+        assert!(matches!(r2.aux(b"ZD"), Ok(Aux::Char(b'1'))));
+        assert!(r2.aux(b"oD").is_err());
     }
 
     /// The aligner made R1's chr1 segment primary, and it lies wholly inside
@@ -1432,7 +1421,7 @@ mod tests {
         sup.push_aux(b"NM", Aux::I32(0)).unwrap();
         let r2 = rec(b"h", 0, 40, 60, 0x80 | REVERSE, &[Cigar::Match(80)], &c1[40..120], (0, 40));
 
-        let out = resolve_with(&[], vec![sup, prim, r2]);
+        let out = resolve_with(&["--keep", "r2"], vec![sup, prim, r2]);
         let r1s: Vec<&Record> = out.iter().filter(|r| !r.is_last_in_template()).collect();
         assert_eq!(r1s.len(), 1, "one R1 line, not an unmapped primary plus a promoted one");
         let r1 = r1s[0];
@@ -1449,6 +1438,36 @@ mod tests {
         assert_eq!(string_tag(r2, b"MC").as_deref(), Some("20M60S"));
         assert!(!r2.is_proper_pair() && !r1.is_proper_pair(), "mates on different references");
         assert_eq!(r2.insert_size(), 0);
+    }
+
+    /// bwa -M labels the second piece of a split read secondary. R1 here is chr1 60 bp then
+    /// chr2 20 bp across a ligation junction, and R2 reads chr2 from the far end, so the mates
+    /// overlap on R1's chr2 piece. With --split-secondary the piece takes part and R2 gives
+    /// up its copy of the overlap (--keep r1); the piece is written back as secondary. Without
+    /// it, the secondary piece is ignored and nothing is resolved.
+    #[test]
+    fn split_secondary_resolves_an_overlap_across_a_junction() {
+        let (c1, c2) = (genome(7, 300), genome(8, 300));
+        let read1: Vec<u8> = [&c1[40..100], &c2[100..120]].concat();
+        let make = || {
+            let mut prim = rec(b"j", 0, 40, 60, 0x40, &[Cigar::Match(60), Cigar::SoftClip(20)], &read1, (1, 100));
+            prim.push_aux(b"SA", Aux::String("chr2,101,+,60S20M,60,0;")).unwrap();
+            let mut piece = rec(b"j", 1, 100, 60, 0x40 | 0x100, &[Cigar::HardClip(60), Cigar::Match(20)], &c2[100..120], (1, 100));
+            piece.push_aux(b"SA", Aux::String("chr1,41,+,60M20S,60,0;")).unwrap();
+            let r2 = rec(b"j", 1, 100, 60, 0x80 | REVERSE, &[Cigar::Match(80)], &c2[100..180], (0, 40));
+            vec![prim, piece, r2]
+        };
+
+        let out = resolve_with(&["--keep", "r1", "--split-secondary"], make());
+        let r2 = out.iter().find(|r| r.is_last_in_template()).unwrap();
+        assert_eq!((cigar_text(r2).as_str(), r2.pos()), ("20S60M", 120), "R2 gives up chr2 100-120");
+        let piece = out.iter().find(|r| !r.is_last_in_template() && r.tid() == 1).unwrap();
+        assert!(piece.is_secondary() && !piece.is_supplementary(), "written back as secondary");
+        assert!(piece.aux(b"o2").is_err(), "the temporary marker is removed");
+
+        let out = resolve_with(&["--keep", "r1"], make());
+        let r2 = out.iter().find(|r| r.is_last_in_template()).unwrap();
+        assert_eq!(cigar_text(r2), "80M", "without the flag the secondary piece is ignored");
     }
 
     /// When R1's supplementary is clipped, the SA on R1's primary lists its
@@ -1469,7 +1488,7 @@ mod tests {
         sup.push_aux(b"SA", Aux::String("chr1,41,+,60M20S,60,0;")).unwrap();
         let r2 = rec(b"s", 1, 105, 60, 0x80 | REVERSE, &[Cigar::Match(35)], &c2[105..140], (0, 40));
 
-        let out = resolve_with(&[], vec![prim, sup, r2]);
+        let out = resolve_with(&["--keep", "r2"], vec![prim, sup, r2]);
         assert_eq!(cigar_text(&out[1]), "60H5M15S");
         assert_eq!(string_tag(&out[0], b"SA").as_deref(), Some("chr2,101,+,60S5M15S,40,0;"));
         assert_eq!(string_tag(&out[1], b"SA").as_deref(), Some("chr1,41,+,60M20S,60,0;"));

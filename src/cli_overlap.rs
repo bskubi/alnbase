@@ -5,66 +5,20 @@
 //! happen to ship in one binary: this one is a BAM-to-BAM filter meant to run
 //! upstream of *any* caller, including callers that are not this one.
 //!
-//! The defaults are the conservative ones. A template whose fragment length
-//! cannot be established is passed through untouched rather than guessed at,
-//! the discarded copy is soft-clipped rather than destroyed, and qualities are
-//! never raised past a cap that assumes the two mates are not independent
-//! observations -- because they are not.
+//! The defaults are the conservative ones: the discarded copy is soft-clipped
+//! rather than destroyed.
 
 use std::path::PathBuf;
 
 use clap::{Args, ValueEnum};
 
-use crate::overlap::{Keep, MatchQual, MismatchBase, MismatchQual, Options, Unresolved};
-
-/// What to do to the qualities of two bases that disagree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum MismatchQualArg {
-    /// Leave both alone.
-    None,
-    /// Zero both. Symmetric, and picks no winner.
-    ZeroBoth,
-    /// Zero the weaker call only.
-    ZeroLoser,
-    /// Zero the weaker call and reduce the stronger one by what it beat.
-    Subtract,
-}
-
-/// What to do to the base calls of two bases that disagree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum MismatchBaseArg {
-    /// Keep both calls; the quality policy already marks the conflict.
-    None,
-    /// Replace both with N.
-    SetN,
-}
-
-/// What to do to the qualities of two bases that agree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum MatchQualArg {
-    None,
-    Max,
-    /// Sum, capped by `--qual-cap`.
-    SumCapped,
-}
+use crate::overlap::{Keep, Options};
 
 /// Which end keeps its copy of the overlap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum KeepArg {
     R1,
     R2,
-    /// Whichever scores higher on the covering records' MAPQ and base quality.
-    Score,
-}
-
-/// What to do with a template whose fragment length could not be established.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum UnresolvedArg {
-    /// Write it unmodified, tagged. Coverage is preserved and the tag makes the
-    /// affected reads filterable downstream.
-    Pass,
-    /// Discard the template.
-    Drop,
 }
 
 /// How the discarded copy is removed.
@@ -76,6 +30,21 @@ pub enum ClipMode {
     Soft,
     /// Convert to hard clip, discarding the bases.
     Hard,
+}
+
+/// What to do with a read whose every aligned base lies inside the stretch its mate keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ContainedMode {
+    /// Keep its records exactly as aligned, set the QC-fail flag (0x200) on each, and tag them
+    /// (see --contained-tag). Its alignment stays visible, so a contact caller can still see
+    /// that both mates read one fragment. Its bases duplicate the mate's, so a base-level count
+    /// (e.g. methylation) should leave QC-fail records out: upstream with `samtools view -F
+    /// 0x200`, or downstream by extracting `is_qc_fail` with `alnbase query -F` and filtering on
+    /// it. A run that also calls contacts filters downstream, since contacts use these records.
+    Flag,
+    /// Write it as SAM describes an unmapped read: no alignment, MAPQ 0, alignment tags gone.
+    /// Indistinguishable downstream from a mate that never aligned.
+    Unmap,
 }
 
 /// What to do about stale alignment tags.
@@ -101,9 +70,8 @@ pub struct OverlapArgs {
     ///
     ///     samtools collate -O in.bam | alnbase overlap - - | alnbase query --query-file q.toml - ...
     ///
-    /// Adapter trimming should already have happened. Read-through is handled
-    /// -- bases past the end of the molecule are clipped either way -- but an
-    /// adapter that mismaps rather than soft-clipping will perturb the estimate.
+    /// Which bases overlap is decided from the alignments: see the `overlap`
+    /// module for the rule and its known limits.
     pub input: PathBuf,
 
     /// Output BAM, or '-' for standard output. Same order as the input.
@@ -114,130 +82,69 @@ pub struct OverlapArgs {
     #[arg(long, value_name = "FILE")]
     pub refr: Option<PathBuf>,
 
-    // -- establishing the fragment length ----------------------------------
     /// Permitted disagreement between one read's records about its length.
-    #[arg(long, value_name = "N", default_value_t = 0, help_heading = "Fragment length")]
+    #[arg(long, value_name = "N", default_value_t = 0, help_heading = "Resolution")]
     pub length_tolerance: usize,
 
-    /// Overlaps shorter than this are left alone.
-    #[arg(long, value_name = "N", default_value_t = 4, help_heading = "Fragment length")]
-    pub min_overlap: usize,
-
-    /// Reference-matched base pairs required to believe a fragment length.
-    #[arg(long, value_name = "N", default_value_t = 3, help_heading = "Fragment length")]
-    pub min_support: usize,
-
-    /// Fraction of the implied overlap the agreeing pairs must span.
-    #[arg(long, value_name = "F", default_value_t = 0.7, help_heading = "Fragment length")]
-    pub min_span_frac: f32,
-
-    /// How far the supporting pairs may stop short of either read's last
-    /// aligned base.
-    ///
-    /// This is the test that does most of the work. An overlap's two ends are
-    /// the two reads' 3' termini, so the true set of matched pairs reaches both
-    /// by construction; a set thrown off by a repeat, or by the same locus
-    /// appearing twice in the molecule, generally does not.
-    #[arg(long, value_name = "N", default_value_t = 5, help_heading = "Fragment length")]
-    pub max_anchor_slack: usize,
-
-    /// Bases a read may still have aligned past the end of the implied molecule.
-    ///
-    /// A fragment length is a claim about where the molecule stops, so anything
-    /// beyond it is adapter and should not align. Genuine read-through leaves
-    /// those bases soft-clipped and this count is zero. Raise it only to absorb
-    /// a stray adapter alignment.
-    #[arg(long, value_name = "N", default_value_t = 0, help_heading = "Fragment length")]
-    pub max_past_end: usize,
-
-    /// Mismatch fraction over the overlap above which nothing is merged.
-    ///
-    #[arg(long, value_name = "F", default_value_t = 0.15, help_heading = "Fragment length")]
-    pub max_mismatch_frac: f32,
-
-    /// A rival fragment length this well supported blocks the merge.
-    #[arg(long, value_name = "F", default_value_t = 0.8, help_heading = "Fragment length")]
-    pub ambiguity_ratio: f32,
-
-    /// A rival this close in length, over a disjoint stretch of the read, is
-    /// reported as an indel disagreement rather than as an ambiguous length.
-    #[arg(long, value_name = "N", default_value_t = 10, help_heading = "Fragment length")]
-    pub indel_window: usize,
-
-    /// What to do with a template whose fragment length could not be
-    /// established.
-    #[arg(long, value_enum, default_value = "pass", help_heading = "Fragment length")]
-    pub on_unresolved: UnresolvedArg,
-
-    // -- consensus ---------------------------------------------------------
-    /// What to do to the qualities of two bases that disagree.
-    #[arg(long, value_enum, default_value = "subtract", help_heading = "Consensus")]
-    pub mismatch_qual: MismatchQualArg,
-
-    /// What to do to the base calls of two bases that disagree.
-    #[arg(long, value_enum, default_value = "none", help_heading = "Consensus")]
-    pub mismatch_base: MismatchBaseArg,
-
-    /// What to do to the qualities of two bases that agree.
-    #[arg(long, value_enum, default_value = "sum-capped", help_heading = "Consensus")]
-    pub match_qual: MatchQualArg,
-
-    /// Ceiling on a combined quality.
-    ///
-    /// The cap is not a formality. Two mates are the same molecule, so a
-    /// pre-amplification polymerase error appears in both and the observations
-    /// are not independent; summing to the SAM maximum would assert a
-    /// confidence the evidence does not support, and several callers mishandle
-    /// anything above 41 in any case.
-    #[arg(long, value_name = "N", default_value_t = 40, help_heading = "Consensus")]
-    pub qual_cap: u8,
-
     // -- resolution --------------------------------------------------------
-    /// Which end keeps its copy of the overlap.
-    #[arg(long, value_enum, default_value = "score", help_heading = "Resolution")]
+    /// Which end keeps its copy of the overlap. The other loses it.
+    #[arg(long, value_enum, default_value = "r1", help_heading = "Resolution")]
     pub keep: KeepArg,
-
-    /// Weight on mean base quality relative to mean MAPQ when scoring the ends.
-    #[arg(long, value_name = "F", default_value_t = 1.0, help_heading = "Resolution")]
-    pub score_qual_weight: f32,
 
     /// How the discarded copy is removed.
     #[arg(long, value_enum, default_value = "soft", help_heading = "Resolution")]
     pub clip_mode: ClipMode,
 
-    /// Do not clip terminal indels off the kept 3' end.
+    /// Treat a secondary record that has an SA tag as a supplementary: a piece of a split
+    /// read.
+    ///
+    /// The SAM specification calls the pieces of a split (chimeric) read supplementary, but
+    /// bwa's -M, which bwameth always passes, labels them secondary. A secondary is otherwise
+    /// left out of resolution, because it is an alternative placement of the same bases. So
+    /// without this, an overlap between mates that crosses a ligation junction is not
+    /// resolved, and its bases are counted from both mates. A secondary without an SA tag is
+    /// still left out. The pieces are written back as secondary.
     #[arg(long, help_heading = "Resolution")]
-    pub keep_terminal_indels: bool,
+    pub split_secondary: bool,
 
-    /// Matched bases within which an indel counts as terminal.
-    #[arg(long, value_name = "N", default_value_t = 3, help_heading = "Resolution")]
-    pub terminal_indel_window: usize,
+    /// What to do with a read that has nothing left once the overlap is resolved: every aligned
+    /// base lies inside the stretch its mate keeps (a fragment no longer than the read).
+    #[arg(long, value_enum, default_value = "flag", help_heading = "Resolution")]
+    pub contained: ContainedMode,
 
     // -- output ------------------------------------------------------------
     /// Handling of NM, MD and AS, which describe the pre-clip alignment.
     #[arg(long, value_enum, default_value = "strip", help_heading = "Output")]
     pub stale_tags: StaleTags,
 
-    /// Tag to carry the inferred fragment length.
+    /// Tag to carry the fragment length implied by the overlap.
     ///
-    /// This is the one number another tool is likely to want, so it gets a tag
-    /// of its own rather than sharing the diagnostic prefix below. Two
-    /// characters, written only when a fragment resolves; a fragment whose
-    /// length could not be established gets no length tag rather than a guess.
+    /// Written on every record of a template whose mates overlap, and only
+    /// then. It is the clipped mate's first clipped base and its partner on the
+    /// kept mate read as one fragment base, so it is the true length whenever
+    /// the clip starts in the right place.
     #[arg(long, value_name = "TAG", default_value = "XL", help_heading = "Output")]
     pub length_tag: String,
 
-    /// Prefix for the per-template tags this step writes.
+    /// First character of the tags this step uses besides the length tag:
+    /// the contained tag (`oD` by default) and a marker it removes again before
+    /// writing (`o2`).
     ///
-    /// Two characters, of which this is the first. The default is lower case
-    /// deliberately: `XM` and `XG` are Bismark's methylation-call string and
-    /// genome-conversion tag, and this is a methyl pipeline, so writing there
-    /// would corrupt the very thing downstream is about to read.
+    /// The default is lower case deliberately: `XM` and `XG` are Bismark's
+    /// methylation-call string and genome-conversion tag, and this is a methyl
+    /// pipeline, so writing there would corrupt the very thing downstream is
+    /// about to read.
     #[arg(long, value_name = "C", default_value = "o", help_heading = "Output")]
     pub tag_prefix: String,
 
-    /// Do not write the per-template tags (the length tag and the prefix
-    /// tags).
+    /// Tag marking a record kept under `--contained flag`: its bases are all duplicated by its
+    /// mate. The value is the mate that holds them ('1' or '2'). Defaults to the tag prefix
+    /// followed by D (`oD`). Written even with --no-tag, because it explains a flag that changes
+    /// how the record must be counted.
+    #[arg(long, value_name = "TAG", help_heading = "Output")]
+    pub contained_tag: Option<String>,
+
+    /// Do not write the length tag.
     ///
     /// Tags that describe an alignment this step changed are still kept
     /// correct, because leaving them stale would make the record wrong: NM, MD,
@@ -248,18 +155,10 @@ pub struct OverlapArgs {
 
     /// Write per-run statistics to this file, or '-' for standard error.
     ///
-    /// A tidy three-column TSV: `section`, `key`, `value`, so scalars and
-    /// histograms share one row shape and the whole file loads with a single
-    /// `read_csv`. It is the only record of how much evidence this step
-    /// removed, which is both what a reviewer eventually asks for and the first
-    /// thing to check when a concordance test disagrees by a fraction of a
-    /// percent.
+    /// A tidy three-column TSV: `section`, `key`, `value`: how many templates
+    /// overlapped, and how many bases and records were clipped or dropped.
     #[arg(long, value_name = "FILE", help_heading = "Output")]
     pub stats: Option<PathBuf>,
-
-    /// Report each refused template to standard error.
-    #[arg(long, help_heading = "Output")]
-    pub report_unresolved: bool,
 
     /// Compression threads for reading and writing the BAM.
     #[arg(short = '@', long, default_value_t = 1, help_heading = "Output")]
@@ -274,51 +173,28 @@ impl OverlapArgs {
     pub fn options(&self) -> Options {
         Options {
             length_tolerance: self.length_tolerance,
-            min_overlap: self.min_overlap,
-            min_support: self.min_support,
-            min_span_frac: self.min_span_frac,
-            max_anchor_slack: self.max_anchor_slack,
-            max_past_end: self.max_past_end,
-            max_mismatch_frac: self.max_mismatch_frac,
-            ambiguity_ratio: self.ambiguity_ratio,
-            indel_window: self.indel_window,
-            on_unresolved: match self.on_unresolved {
-                UnresolvedArg::Pass => Unresolved::Pass,
-                UnresolvedArg::Drop => Unresolved::Drop,
-            },
-            mismatch_qual: match self.mismatch_qual {
-                MismatchQualArg::None => MismatchQual::None,
-                MismatchQualArg::ZeroBoth => MismatchQual::ZeroBoth,
-                MismatchQualArg::ZeroLoser => MismatchQual::ZeroLoser,
-                MismatchQualArg::Subtract => MismatchQual::Subtract,
-            },
-            mismatch_base: match self.mismatch_base {
-                MismatchBaseArg::None => MismatchBase::None,
-                MismatchBaseArg::SetN => MismatchBase::SetN,
-            },
-            match_qual: match self.match_qual {
-                MatchQualArg::None => MatchQual::None,
-                MatchQualArg::Max => MatchQual::Max,
-                MatchQualArg::SumCapped => MatchQual::SumCapped,
-            },
-            qual_cap: self.qual_cap,
             keep: match self.keep {
                 KeepArg::R1 => Keep::R1,
                 KeepArg::R2 => Keep::R2,
-                KeepArg::Score => Keep::Score,
             },
-            score_qual_weight: self.score_qual_weight,
             hard_clip: self.clip_mode == ClipMode::Hard,
-            clean_kept_3prime: !self.keep_terminal_indels,
-            terminal_indel_window: self.terminal_indel_window,
-            // Only worth collecting when there is a reference to score them
-            // against.
         }
     }
 
     /// The two-character tag for a one-character suffix.
     pub fn tag(&self, suffix: char) -> [u8; 2] {
         [self.tag_prefix.as_bytes()[0], suffix as u8]
+    }
+
+    /// The tag marking a read whose bases are all duplicated by its mate.
+    pub fn contained_tag(&self) -> [u8; 2] {
+        match &self.contained_tag {
+            Some(t) => {
+                let b = t.as_bytes();
+                [b[0], b[1]]
+            }
+            None => self.tag('D'),
+        }
     }
 
     /// The tag carrying the inferred fragment length.
@@ -387,32 +263,32 @@ impl OverlapArgs {
                 self.length_tag, self.tag_prefix
             ));
         }
-        if self.qual_cap > 93 {
-            return Err("--qual-cap above 93 is not representable in SAM".to_string());
-        }
-        if !(0.0..=1.0).contains(&self.min_span_frac) {
-            return Err("--min-span-frac is a fraction, so it must be in [0, 1]".to_string());
-        }
-        if !(0.0..=1.0).contains(&self.max_mismatch_frac) {
-            return Err("--max-mismatch-frac is a fraction, so it must be in [0, 1]".to_string());
-        }
-        if self.min_support == 0 {
-            return Err(
-                "--min-support 0 would let a fragment length be believed on no evidence \
-                 at all"
-                    .to_string(),
-            );
+        if let Some(t) = &self.contained_tag {
+            let b = t.as_bytes();
+            if b.len() != 2 || !b[0].is_ascii_alphabetic() || !b[1].is_ascii_alphanumeric() {
+                return Err(format!(
+                    "--contained-tag must be two characters, a letter then a letter or digit, \
+                     not {t:?}"
+                ));
+            }
+            let mut taken: Vec<String> = ["XM", "XR", "XG", "NM", "MD", "AS", "SA", "MC", "MQ"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            taken.push(self.length_tag.clone());
+            taken.push(String::from_utf8_lossy(&self.tag('2')).into_owned());
+            if taken.iter().any(|x| x == t) {
+                return Err(format!(
+                    "--contained-tag {t} is already written by this step or means something \
+                     else by convention; choose another"
+                ));
+            }
         }
         if !(0..=9).contains(&self.compression_level) {
             return Err(format!(
                 "--compression-level must be 0 (uncompressed) to 9, not {}",
                 self.compression_level
             ));
-        }
-        if self.min_overlap == 0 {
-            return Err(
-                "--min-overlap 0 would try to resolve a zero-length overlap".to_string()
-            );
         }
         Ok(())
     }
@@ -445,10 +321,8 @@ mod tests {
     fn the_defaults_are_the_conservative_ones() {
         let a = parse(&[]);
         let o = a.options();
-        assert_eq!(o.on_unresolved, Unresolved::Pass, "never guess a fragment length");
         assert!(!o.hard_clip, "reversible beats irreversible");
-        assert_eq!(o.mismatch_base, MismatchBase::None, "never destroy a base call");
-        assert_eq!(o.qual_cap, 40, "the mates are not independent observations");
+        assert_eq!(o.keep, Keep::R1);
         assert_eq!(a.stale_tags, StaleTags::Strip);
         assert!(a.validate().is_ok());
     }
@@ -509,6 +383,17 @@ mod tests {
     }
 
     #[test]
+    fn the_contained_tag_defaults_to_the_prefix_and_refuses_a_taken_name() {
+        assert_eq!(&parse(&[]).contained_tag(), b"oD");
+        assert_eq!(&parse(&["--tag-prefix", "q"]).contained_tag(), b"qD");
+        assert_eq!(&parse(&["--contained-tag", "ZD"]).contained_tag(), b"ZD");
+        assert!(parse(&["--contained-tag", "XL"]).validate().is_err(), "the length tag");
+        assert!(parse(&["--contained-tag", "o2"]).validate().is_err(), "the marker tag");
+        assert!(parse(&["--contained-tag", "D"]).validate().is_err(), "one character");
+        assert!(parse(&["--contained-tag", "ZD"]).validate().is_ok());
+    }
+
+    #[test]
     fn tags_are_built_from_the_prefix() {
         assert_eq!(&parse(&[]).tag('L'), b"oL");
         assert_eq!(&parse(&["--tag-prefix", "q"]).tag('V'), b"qV");
@@ -516,10 +401,7 @@ mod tests {
 
     #[test]
     fn nonsense_thresholds_are_refused() {
-        assert!(parse(&["--min-support", "0"]).validate().is_err());
-        assert!(parse(&["--min-overlap", "0"]).validate().is_err());
-        assert!(parse(&["--qual-cap", "94"]).validate().is_err());
-        assert!(parse(&["--min-span-frac", "1.5"]).validate().is_err());
+        assert!(parse(&["--compression-level", "10"]).validate().is_err());
         assert!(parse(&["--tag-prefix", "ov"]).validate().is_err());
     }
 
@@ -540,21 +422,9 @@ mod tests {
 
     #[test]
     fn policies_map_through() {
-        assert_eq!(
-            parse(&["--mismatch-qual", "zero-both"]).options().mismatch_qual,
-            MismatchQual::ZeroBoth
-        );
-        assert_eq!(
-            parse(&["--match-qual", "none"]).options().match_qual,
-            MatchQual::None
-        );
         assert_eq!(parse(&["--keep", "r2"]).options().keep, Keep::R2);
         assert!(parse(&["--clip-mode", "hard"]).options().hard_clip);
-        assert!(!parse(&["--keep-terminal-indels"]).options().clean_kept_3prime);
-        assert_eq!(
-            parse(&["--on-unresolved", "drop"]).options().on_unresolved,
-            Unresolved::Drop
-        );
+        assert_eq!(parse(&["--length-tolerance", "2"]).options().length_tolerance, 2);
     }
 
 }

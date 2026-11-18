@@ -2,23 +2,45 @@
 //!
 //! A sequenced fragment is one linear molecule. R1 reads it from one end, R2
 //! from the other, and a chimeric aligner may split either read across loci.
-//! Where the two reads reach far enough to meet, the same physical bases were
-//! observed twice. Counting them twice inflates the coverage, and it makes the
-//! two observations look like independent agreement.
+//! Where the two reads reach far enough to meet, the same bases of the fragment
+//! were read twice. One mate keeps its copy; the other mate's copy is
+//! soft-clipped, so a downstream count sees each base once.
 //!
-//! # Reference intervals are the wrong key
+//! # Finding the overlap
 //!
-//! The incumbents (`bamUtil clipOverlap`, `fgbio ClipBam`) find the overlap by
-//! intersecting the two mates' reference intervals. That silently assumes the
-//! molecule is colinear with the reference, which a ligation product is not: a
-//! Hi-C fragment visits two loci, so "R1's interval ∩ R2's interval" is not the
-//! set of doubly-observed bases and can be empty when the overlap is large.
+//! The overlap is a 3' stretch of both reads, so the mate that gives up its
+//! copy loses a suffix: everything from one base through its 3' end. The rule
+//! that finds that base is stated for R1 kept and R2 clipped; `--keep r2` swaps
+//! the two.
 //!
-//! Everything here is keyed on the **molecule** instead. A ligation product is
-//! still one linear molecule, so every base has a well-defined index along it,
-//! and two bases are the same observation exactly when those indices match.
-//! Reference positions are used only to *discover* the offset between the two
-//! reads' coordinate systems, never to define the overlap.
+//! 1. A base of R2 is *pairable* when it is aligned to the same reference
+//!    position as a base of R1, on the opposite strand. The mates read opposite
+//!    strands of the fragment, so their records covering one fragment base
+//!    always disagree about orientation.
+//! 2. Take R2's pairable base nearest its 5' end, and its partner in R1. If R1
+//!    has more than one, take the one nearest R1's 3' end.
+//! 3. From there, step R2 toward its 5' end and R1 toward its 3' end, one base
+//!    at a time, while the two bases read as copies of one fragment base. This
+//!    carries the edge through bases the aligner clipped, such as a junction
+//!    tail at R1's 3' end. It stops at a disagreement or at the end of either
+//!    read.
+//! 4. Clip R2 from where it stopped through its 3' end, in every record of R2.
+//!
+//! The rule uses no base qualities and refuses nothing. A pair with no pairable
+//! base has no overlap.
+//!
+//! # Known limits
+//!
+//! - **A locus read twice in one molecule** (sister chromatids, homologues,
+//!   `A→B→A` concatemers). If R2's copy of the locus lies outside the overlap
+//!   and R1 also read the locus, that copy is pairable, so R2 is clipped from
+//!   it. Bases only R2 read are lost; none is counted twice.
+//! - **A disagreement in a clipped tail** stops step 3 early, for example a
+//!   sequencing error at R1's 3' end. The R2 bases left unclipped copy R1 bases
+//!   the aligner did not align, which give no calls, so nothing is counted
+//!   twice.
+//! - **No pairable bases**, when the overlap is wholly in clipped bases or the
+//!   mates were placed on different copies of a repeat. The pair is left alone.
 //!
 //! # Three coordinate systems
 //!
@@ -31,51 +53,14 @@
 //! A tool of this class usually fails because it confuses these three. `e` is
 //! what connects them. The code recovers `e` for each record from the clip
 //! operations, and `e` is what puts a hard-clipped supplementary and its
-//! primary into one coordinate system.
-//!
-//! # The estimator
-//!
-//! Given consensus fragment length `L`, R1 occupies fragment indices `[0, len1)`
-//! and R2 occupies `[L - len2, L)`, so `f = e1` and `f = L - 1 - e2`. Any
-//! candidate pair of reference-matched bases `(e1, e2)` implies `L = e1+e2+1`.
-//!
-//! Candidates are grouped by the `L` they imply. The true group is identified
-//! not by its size or its median but by **where it reaches**: whenever an
-//! overlap exists at all, it spans `[max(0, L-len2), min(len1, L))` in fragment
-//! indices, whose two ends are precisely R1's 3'-most base and R2's 3'-most
-//! base. The true group therefore always touches both reads' 3' termini, and a
-//! group that arises from a repeat generally does not.
-//!
-//! That reach is a property of the *set*. It is not a property of any single
-//! pair: `max(len1-1-e1, len2-1-e2)` is minimised at the overlap's midpoint,
-//! not at either terminus, so seeding on one 3'-proximal pair would seed in the
-//! middle. Set reach is also correct in the case where a central-tendency
-//! statistic is not. That case is a short true overlap against a long spurious
-//! one, where the mode picks the spurious group.
-//!
-//! # What is deliberately not merged
-//!
-//! Reference-position match implies molecule-position match only when the
-//! molecule visits each locus once. Shearing a self-ligated circle does not
-//! break that: the product reads `p→b`, junction, `a→p`, which is a circular
-//! permutation of the fragment with every base present exactly once, so it is
-//! handled as an ordinary short chimera and needs no special case. Genuine
-//! two-copy molecules — same-fragment ligation between sister chromatids or
-//! homologues, `A→B→A` concatemers, tandem-repeat phase disagreement — do
-//! break it: they throw off a decoy group that pairs one copy against the
-//! other. The decoy is not refused by its size. It pairs bases that sit far
-//! from both reads' 3' termini, so the anchor test passes it over and the true
-//! group is resolved (see `decide`). A template is refused instead when the
-//! only group implies a molecule shorter than the reads aligned (`past_end`),
-//! or when two groups both pass the anchor test with comparable support
-//! (`ambiguous_L`), because merging on the wrong one would fuse two different
-//! parts of the molecule and produce a false call rather than merely lost
-//! coverage.
+//! primary into one coordinate system. A base at R1 end index `e1` and one at
+//! R2 end index `e2` are the same fragment base exactly when
+//! `e1 + e2 + 1 = L`, the fragment length.
 //!
 //! Everything here is pure. `overlap_apply` applies a plan to real records. The
 //! two are separate, because the reasoning is then easy to test on its own.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use crate::seq::Seq;
 
@@ -233,8 +218,6 @@ pub struct Aln {
     /// The record's own SEQ, reference-forward. Indexed from its first
     /// non-hard-clipped base.
     pub seq: Vec<Seq>,
-    /// Parallel to `seq`. [`QUAL_MISSING`] where the record has no qualities.
-    pub qual: Vec<u8>,
 }
 
 impl Aln {
@@ -348,8 +331,6 @@ struct End {
     len: usize,
     /// Indexed by end index; `None` where no record covers that base.
     bases: Vec<Option<Base>>,
-    /// Largest end index carrying an aligned base.
-    last_aligned: Option<usize>,
     /// Records disagreed about the read length.
     inconsistent: bool,
 }
@@ -369,7 +350,7 @@ impl End {
 fn build_end(alns: &[Aln], want_r1: bool, tolerance: usize) -> End {
     let idx: Vec<usize> = (0..alns.len()).filter(|&i| alns[i].is_r1 == want_r1).collect();
     if idx.is_empty() {
-        return End { len: 0, bases: Vec::new(), last_aligned: None, inconsistent: false };
+        return End { len: 0, bases: Vec::new(), inconsistent: false };
     }
     let lens: Vec<usize> = idx.iter().map(|&i| alns[i].read_length()).collect();
     let len = *lens.iter().max().unwrap();
@@ -402,125 +383,32 @@ fn build_end(alns: &[Aln], want_r1: bool, tolerance: usize) -> End {
             }
         }
     }
-    let last_aligned = bases
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(_, b)| b.as_ref().is_some_and(|b| b.aligned))
-        .map(|(e, _)| e);
-    End { len, bases, last_aligned, inconsistent }
+    End { len, bases, inconsistent }
 }
 
 // ---------------------------------------------------------------------------
 // Options
 // ---------------------------------------------------------------------------
 
-/// What to do to the qualities of two bases that disagree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MismatchQual {
-    None,
-    ZeroBoth,
-    ZeroLoser,
-    /// Loser to zero, winner reduced by the loser's quality. The posterior
-    /// treatment of two conflicting observations, and the default.
-    Subtract,
-}
-
-/// What to do to the base calls of two bases that disagree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MismatchBase {
-    None,
-    SetN,
-}
-
-/// What to do to the qualities of two bases that agree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MatchQual {
-    None,
-    Max,
-    /// Sum, capped. The cap matters here. R1 and R2 are the same molecule, so
-    /// a polymerase error made before amplification appears in both of them.
-    /// The two observations are therefore not independent.
-    SumCapped,
-}
-
-/// Which end gives up its copy of the overlap.
+/// Which end keeps its copy of the overlap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Keep {
     R1,
     R2,
-    Score,
-}
-
-/// What to do with a template whose fragment length could not be established.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Unresolved {
-    /// Write both ends unmodified, tagged. Preserves coverage; downstream must
-    /// tolerate the double count, and the tag makes those reads filterable.
-    Pass,
-    /// Discard the template.
-    Drop,
 }
 
 #[derive(Clone, Debug)]
 pub struct Options {
     /// Permitted disagreement between a read's records about its length.
     pub length_tolerance: usize,
-    /// Overlaps shorter than this are left alone.
-    pub min_overlap: usize,
-    /// Candidate pairs required to believe a fragment length.
-    pub min_support: usize,
-    /// Fraction of the predicted overlap the candidate run must span.
-    pub min_span_frac: f32,
-    /// How far the candidate group may fall short of either read's 3' terminus.
-    pub max_anchor_slack: usize,
-    /// Bases a read may still have aligned past the end of the implied
-    /// molecule. Above zero only to absorb a stray adapter alignment.
-    pub max_past_end: usize,
-    /// Mismatch fraction over the overlap above which nothing is merged.
-    pub max_mismatch_frac: f32,
-    /// A rival fragment length this fraction as well supported blocks merging.
-    pub ambiguity_ratio: f32,
-    /// A rival within this distance, over a disjoint span, is an indel
-    /// disagreement rather than a repeat, and is reported as one.
-    pub indel_window: usize,
-    pub on_unresolved: Unresolved,
-    pub mismatch_qual: MismatchQual,
-    pub mismatch_base: MismatchBase,
-    pub match_qual: MatchQual,
-    pub qual_cap: u8,
     pub keep: Keep,
-    pub score_qual_weight: f32,
     /// Hard-clip rather than soft-clip the discarded copy.
     pub hard_clip: bool,
-    /// Clip terminal indels off the kept 3' end.
-    pub clean_kept_3prime: bool,
-    pub terminal_indel_window: usize,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self {
-            length_tolerance: 0,
-            min_overlap: 4,
-            min_support: 3,
-            min_span_frac: 0.7,
-            max_anchor_slack: 5,
-            max_past_end: 0,
-            max_mismatch_frac: 0.15,
-            ambiguity_ratio: 0.8,
-            indel_window: 10,
-            on_unresolved: Unresolved::Pass,
-            mismatch_qual: MismatchQual::Subtract,
-            mismatch_base: MismatchBase::None,
-            match_qual: MatchQual::SumCapped,
-            qual_cap: 40,
-            keep: Keep::Score,
-            score_qual_weight: 1.0,
-            hard_clip: false,
-            clean_kept_3prime: true,
-            terminal_indel_window: 3,
-        }
+        Self { length_tolerance: 0, keep: Keep::R1, hard_clip: false }
     }
 }
 
@@ -539,11 +427,6 @@ pub struct RecordPlan {
     /// Make the resulting clips hard rather than soft.
     pub hard_front: bool,
     pub hard_back: bool,
-    /// SEQ indices whose quality becomes this value. Absolute, not a delta, so
-    /// that re-running cannot compound.
-    pub qual_set: Vec<(usize, u8)>,
-    /// SEQ indices whose base call becomes this value.
-    pub base_set: Vec<(usize, Seq)>,
     /// Nothing aligned survives.
     pub drop: bool,
     /// This supplementary becomes the end's primary alignment, because the
@@ -555,98 +438,37 @@ pub struct RecordPlan {
 
 impl RecordPlan {
     pub fn is_empty(&self) -> bool {
-        self.clip_front == 0
-            && self.clip_back == 0
-            && self.qual_set.is_empty()
-            && self.base_set.is_empty()
-            && !self.drop
-            && !self.promote
+        self.clip_front == 0 && self.clip_back == 0 && !self.drop && !self.promote
     }
-}
-
-/// Why a template's fragment length was not established.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reason {
-    /// Too few candidate pairs agreed on any fragment length.
-    LowSupport,
-    /// The agreeing pairs covered too little of the implied overlap.
-    ShortSpan,
-    /// The candidate group did not reach both reads' 3' termini, so it is not
-    /// where a real overlap would sit.
-    AnchorSlack,
-    /// The implied fragment length is shorter than what one of the reads
-    /// demonstrably aligned, so the length contradicts its own evidence.
-    PastEnd,
-    /// Too many bases disagreed for the alignment to be believable.
-    HighMismatch,
-    /// A second fragment length was about as well supported: the molecule
-    /// appears to hold two copies of a locus.
-    AmbiguousL,
-    /// A second fragment length nearby, over a disjoint span: the mates
-    /// disagree about an indel rather than about which locus they are on.
-    IndelDisagreement,
-    /// One read's records disagreed about its length.
-    InconsistentLength,
-}
-
-impl Reason {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Reason::LowSupport => "low_support",
-            Reason::ShortSpan => "short_span",
-            Reason::AnchorSlack => "anchor_slack",
-            Reason::PastEnd => "past_end",
-            Reason::HighMismatch => "high_mismatch",
-            Reason::AmbiguousL => "ambiguous_L",
-            Reason::IndelDisagreement => "indel_disagreement",
-            Reason::InconsistentLength => "inconsistent_length",
-        }
-    }
-    pub const ALL: [Reason; 8] = [
-        Reason::LowSupport,
-        Reason::ShortSpan,
-        Reason::AnchorSlack,
-        Reason::PastEnd,
-        Reason::HighMismatch,
-        Reason::AmbiguousL,
-        Reason::IndelDisagreement,
-        Reason::InconsistentLength,
-    ];
 }
 
 /// A resolved template's numbers, which become its tags.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Resolution {
+    /// The fragment length implied by where the clip starts: the clipped
+    /// mate's first clipped base and its partner on the kept mate are one
+    /// fragment base.
     pub l: usize,
+    /// Bases of the clipped mate's read from the clip through its 3' end.
     pub overlap: usize,
-    pub support: usize,
-    pub span_frac: f32,
-    pub mismatches: usize,
     pub kept_r1: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Verdict {
-    /// The two ends do not meet, or meet in fewer than `min_overlap` bases.
-    NoOverlap { l: Option<usize> },
+    /// No base of the discarded mate is pairable, or the template is
+    /// single-ended.
+    NoOverlap,
     Resolved(Resolution),
-    Unresolved { reason: Reason, l: Option<usize> },
+    /// One read's records disagreed about its length, so end indices are not
+    /// trustworthy. Left alone.
+    InconsistentLength,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Counts {
-    pub positions_compared: u64,
-    pub positions_match: u64,
-    pub positions_mismatch: u64,
-    /// In the overlap, but observed by only one end (an indel or a clip).
-    pub positions_unpaired: u64,
-    /// Skipped because a base call was ambiguous.
-    pub positions_ambiguous: u64,
     pub bases_clipped: u64,
     pub bases_hard_clipped: u64,
-    pub quals_raised: u64,
-    pub quals_lowered: u64,
-    pub bases_set_n: u64,
     pub records_dropped: u64,
 }
 
@@ -659,101 +481,13 @@ pub struct Outcome {
 
 impl Default for Outcome {
     fn default() -> Self {
-        Self {
-            plans: Vec::new(),
-            verdict: Verdict::NoOverlap { l: None },
-            counts: Counts::default(),
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Base comparison
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Class {
-    Match,
-    Mismatch,
-}
-
-/// Classify two observations of one fragment position.
-///
-/// Both records store SEQ reference-forward, so two bases at the same reference
-/// position are already on the same strand and compare directly with no
-/// complementing. An ambiguous call on either side is no evidence either way,
-/// so it is skipped rather than counted as agreement or disagreement.
-fn classify(a: Seq, b: Seq) -> Option<Class> {
-    if a.is_ambiguous() || b.is_ambiguous() || a.is_empty() || b.is_empty() {
-        return None;
-    }
-    Some(if a == b { Class::Match } else { Class::Mismatch })
-}
-
-// ---------------------------------------------------------------------------
-// Fragment span
-// ---------------------------------------------------------------------------
-
-/// Fragment indices observed by both ends, given a fragment length.
-///
-/// `[max(0, L-len2), min(len1, L))`. The clamps are not decoration: they are
-/// what makes an untrimmed adapter read-through — where `L < len1`, so R1's
-/// tail runs off the end of the molecule — come out as the molecule's own
-/// extent, and not as an overlap longer than the fragment itself.
-pub fn overlap_span(l: usize, len1: usize, len2: usize) -> (usize, usize) {
-    let lo = l.saturating_sub(len2);
-    let hi = len1.min(l);
-    if lo >= hi {
-        (0, 0)
-    } else {
-        (lo, hi)
+        Self { plans: Vec::new(), verdict: Verdict::NoOverlap, counts: Counts::default() }
     }
 }
 
 // ---------------------------------------------------------------------------
 // Planning
 // ---------------------------------------------------------------------------
-
-/// One candidate fragment length and what supports it.
-#[derive(Clone, Debug)]
-struct Group {
-    l: usize,
-    n: usize,
-    min_e1: usize,
-    max_e1: usize,
-}
-
-impl Group {
-    fn span(&self) -> usize {
-        self.max_e1 - self.min_e1 + 1
-    }
-    /// How far short of each read's last aligned base the group stops.
-    ///
-    /// The true group reaches both, because the overlap's two ends *are* the
-    /// two reads' 3' termini. Measuring against the last aligned base rather
-    /// than the read length makes this tolerant of a soft-clipped tail and of
-    /// untrimmed adapter, neither of which aligns.
-    fn reach(&self, e1_last: usize, e2_last: usize) -> (usize, usize) {
-        let max_e2 = self.l - 1 - self.min_e1;
-        (e1_last.saturating_sub(self.max_e1), e2_last.saturating_sub(max_e2))
-    }
-
-    /// Bases still aligned past the end of the molecule this length implies.
-    ///
-    /// A fragment length is a claim about where the molecule stops. Anything a
-    /// read holds beyond that is adapter, and adapter does not align to the
-    /// locus the fragment came from. So a length that leaves aligned bases past
-    /// its own end contradicts itself, whatever else it has going for it.
-    ///
-    /// This is what separates a genuine short fragment from a molecule holding
-    /// one locus twice. Real read-through leaves those bases soft-clipped and
-    /// the count is zero; a decoy that pairs one copy against the other implies
-    /// a molecule shorter than the reads demonstrably aligned to it.
-    fn past_end(&self, e1_last: usize, e2_last: usize) -> usize {
-        let last = self.l - 1;
-        e1_last.saturating_sub(last) + e2_last.saturating_sub(last)
-    }
-}
 
 /// Plan the resolution of one template's alignments.
 ///
@@ -771,11 +505,11 @@ pub fn plan(alns: &[Aln], opts: &Options) -> Outcome {
     // a dropped primary's flag to a survivor, so an exit that skipped it would
     // emit a template with no primary -- invisible until some downstream tool
     // that reads primaries only came up short.
-    finish(&mut out, alns, opts);
+    finish(&mut out, alns);
     out
 }
 
-/// Fill in `out`'s verdict and per-record edits. See [`plan`].
+/// Fill in `out`'s verdict and per-record edits. See the module documentation.
 fn decide(out: &mut Outcome, alns: &[Aln], opts: &Options) {
     let r1 = build_end(alns, true, opts.length_tolerance);
     let r2 = build_end(alns, false, opts.length_tolerance);
@@ -783,385 +517,73 @@ fn decide(out: &mut Outcome, alns: &[Aln], opts: &Options) {
         return; // single-ended: nothing to pair against
     }
     if r1.inconsistent || r2.inconsistent {
-        out.verdict = Verdict::Unresolved { reason: Reason::InconsistentLength, l: None };
+        out.verdict = Verdict::InconsistentLength;
         return;
     }
+    let keep_r1 = opts.keep == Keep::R1;
+    let (kept, lost) = if keep_r1 { (&r1, &r2) } else { (&r2, &r1) };
 
-    let groups = candidate_groups(&r1, &r2);
-
-    let (Some(a1), Some(a2)) = (r1.last_aligned, r2.last_aligned) else {
-        return;
-    };
-
-    // --- choose a fragment length -----------------------------------------
-    //
-    // Not the mode and not the median: the group that reaches both reads' 3'
-    // termini. A short true overlap beats a long spurious one here, which is
-    // the case a central-tendency statistic gets backwards.
-    let best = groups.values().min_by(|a, b| {
-        let (ra1, ra2) = a.reach(a1, a2);
-        let (rb1, rb2) = b.reach(a1, a2);
-        ra1.max(ra2)
-            .cmp(&rb1.max(rb2))
-            .then(b.n.cmp(&a.n))
-            .then(a.l.cmp(&b.l))
-    });
-    let Some(best) = best.cloned() else {
+    // Steps 1 and 2: the discarded mate's pairable base nearest its 5' end.
+    let Some((mut d, mut k)) = edge(kept, lost) else {
         return;
     };
-
-    let (lo, hi) = overlap_span(best.l, r1.len, r2.len);
-    let predicted = hi - lo;
-    if predicted < opts.min_overlap {
-        out.verdict = Verdict::NoOverlap { l: Some(best.l) };
-        return;
+    // Step 3: toward the discarded mate's 5' end and the kept mate's 3' end.
+    while d > 0 && k + 1 < kept.len && copies(alns, kept.base(k + 1), lost.base(d - 1)) {
+        d -= 1;
+        k += 1;
     }
-
-    // --- compare the overlap ----------------------------------------------
-    let mut cmp: Vec<(usize, usize, Class)> = Vec::with_capacity(predicted);
-    for f in lo..hi {
-        let (e1, e2) = (f, best.l - 1 - f);
-        let (Some(b1), Some(b2)) = (r1.base(e1), r2.base(e2)) else {
-            out.counts.positions_unpaired += 1;
-            continue;
-        };
-        if !b1.aligned || !b2.aligned {
-            out.counts.positions_unpaired += 1;
-            continue;
-        }
-        let (s1, s2) = (alns[b1.rec].seq[b1.seq], alns[b2.rec].seq[b2.seq]);
-        match classify(s1, s2) {
-            None => out.counts.positions_ambiguous += 1,
-            Some(c) => {
-                out.counts.positions_compared += 1;
-                match c {
-                    Class::Match => out.counts.positions_match += 1,
-                    Class::Mismatch => out.counts.positions_mismatch += 1,
-                }
-                cmp.push((e1, e2, c));
-            }
-        }
-    }
-
-    // --- validate ---------------------------------------------------------
-    let (reach1, reach2) = best.reach(a1, a2);
-    let hard = out.counts.positions_match + out.counts.positions_mismatch;
-    let mism_frac = if hard == 0 { 0.0 } else { out.counts.positions_mismatch as f32 / hard as f32 };
-    let span_frac = best.span() as f32 / predicted as f32;
-
-    // Only a group that could itself be the answer counts as a rival. A
-    // molecule holding two copies of a locus throws off a large decoy group,
-    // but that group pairs R1's first copy against R2's second, which sit at
-    // opposite ends of their reads -- so it lands far from both 3' termini and
-    // is refused by the anchor test rather than by its size. Comparing sizes
-    // instead would reject the sister-chromatid and A-B-A cases, whose true
-    // group the estimator in fact recovers correctly.
-    let anchored = |g: &Group| {
-        let (x, y) = g.reach(a1, a2);
-        x.max(y) <= opts.max_anchor_slack && g.past_end(a1, a2) <= opts.max_past_end
-    };
-    let rival = groups
-        .values()
-        .filter(|g| g.l != best.l && anchored(g))
-        .max_by_key(|g| g.n)
-        .filter(|g| g.n as f32 >= opts.ambiguity_ratio * best.n as f32);
-
-    let reason = refusal(
-        &best,
-        &groups,
-        rival.is_some(),
-        (reach1.max(reach2), best.past_end(a1, a2)),
-        (span_frac, mism_frac),
-        opts,
-    );
-
-    if let Some(reason) = reason {
-        out.verdict = Verdict::Unresolved { reason, l: Some(best.l) };
-        return;
-    }
-
-    apply_consensus(out, alns, &r1, &r2, &cmp, opts);
-
-    // --- pick the end that gives up its copy ------------------------------
-    let keep_r1 = match opts.keep {
-        Keep::R1 => true,
-        Keep::R2 => false,
-        Keep::Score => {
-            let (m1, q1) = score(&r1, alns, best.l, lo, hi, true);
-            let (m2, q2) = score(&r2, alns, best.l, lo, hi, false);
-            // A read with no quality string (QUAL `*`) has no quality term,
-            // so neither does its mate: one mean against nothing is no contest.
-            let w = opts.score_qual_weight;
-            let (s1, s2) = match (q1, q2) {
-                (Some(q1), Some(q2)) => (m1 + w * q1, m2 + w * q2),
-                _ => (m1, m2),
-            };
-            s1 >= s2 // ties to R1
-        }
-    };
-
-    // The overlap is 3'-terminal on both ends by construction, so the discarded
-    // copy is always a suffix of the read in end-index terms, which is the one
-    // shape a clip can express. `e >= l` is the adapter guard: bases past the
-    // end of the molecule, which both ends lose regardless of who won.
-    let drop_from_1 = if keep_r1 { best.l } else { lo };
-    let drop_from_2 = if keep_r1 { best.l - hi } else { best.l };
-    clip_end(out, alns, true, r1.len, drop_from_1, opts);
-    clip_end(out, alns, false, r2.len, drop_from_2, opts);
-
-    if opts.clean_kept_3prime {
-        let kept = if keep_r1 { &r1 } else { &r2 };
-        clean_terminus(out, alns, kept, opts);
-    }
-
-    out.verdict = Verdict::Resolved(Resolution {
-        l: best.l,
-        overlap: predicted,
-        support: best.n,
-        span_frac,
-        mismatches: out.counts.positions_mismatch as usize,
-        kept_r1: keep_r1,
-    });
+    // Step 4.
+    clip_end(out, alns, !keep_r1, lost.len, d, opts);
+    out.verdict = Verdict::Resolved(Resolution { l: d + k + 1, overlap: lost.len - d, kept_r1: keep_r1 });
 }
 
-/// Group every doubly-observed reference position by the fragment length it
-/// implies.
-///
-/// A candidate is a reference position observed by both ends. The two covering
-/// records must be on opposite strands: R2 is the reverse complement of the
-/// molecule, so wherever R1 and R2 read the same molecule base their records
-/// necessarily disagree about orientation. Requiring agreement instead would
-/// reject every true overlap.
-///
-/// Both position lists are sorted, so this is a merge join rather than a
-/// nested scan -- the lists are read length, and a template with several
-/// supplementaries has several of them.
-fn candidate_groups(r1: &End, r2: &End) -> BTreeMap<usize, Group> {
-    let key = |e: &End| -> Vec<(i32, i64, usize)> {
-        let mut v: Vec<(i32, i64, usize)> = e
-            .bases
+/// The discarded mate's pairable base nearest its 5' end, as `(its end index,
+/// its partner's end index on the kept mate)`.
+fn edge(kept: &End, lost: &End) -> Option<(usize, usize)> {
+    let mut at: HashMap<(i32, i64), Vec<(usize, bool)>> = HashMap::new();
+    for (e, b) in kept.bases.iter().enumerate() {
+        if let Some(Base { refpos: Some(rp), reverse, .. }) = b {
+            at.entry(*rp).or_default().push((e, *reverse));
+        }
+    }
+    lost.bases.iter().enumerate().find_map(|(d, b)| {
+        let b = b.as_ref()?;
+        let partner = at
+            .get(&b.refpos?)?
             .iter()
-            .enumerate()
-            .filter_map(|(i, b)| b.as_ref().and_then(|b| b.refpos.map(|(t, p)| (t, p, i))))
-            .collect();
-        v.sort_unstable();
-        v
+            .filter(|(_, reverse)| *reverse != b.reverse)
+            .map(|(k, _)| *k)
+            .max()?;
+        Some((d, partner))
+    })
+}
+
+/// True when two bases, one per mate, read as copies of one fragment base.
+///
+/// The mates read opposite strands, so in the order each was sequenced their
+/// bases are complements. SEQ is stored reference-forward, so a reverse
+/// record's base is complemented first to get it as sequenced. A base no record
+/// holds, or an ambiguous call, is not a copy of anything.
+fn copies(alns: &[Aln], kept: Option<&Base>, lost: Option<&Base>) -> bool {
+    let (Some(a), Some(b)) = (kept, lost) else {
+        return false;
     };
-    let k1 = key(r1);
-    let k2 = key(r2);
-
-    let mut groups: BTreeMap<usize, Group> = BTreeMap::new();
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < k1.len() && j < k2.len() {
-        let (a, b) = ((k1[i].0, k1[i].1), (k2[j].0, k2[j].1));
-        match a.cmp(&b) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => {
-                let ie = k1[i..].iter().take_while(|x| (x.0, x.1) == a).count();
-                let je = k2[j..].iter().take_while(|x| (x.0, x.1) == b).count();
-                for x in &k1[i..i + ie] {
-                    for y in &k2[j..j + je] {
-                        let (e1, e2) = (x.2, y.2);
-                        let (b1, b2) = (r1.base(e1).unwrap(), r2.base(e2).unwrap());
-                        if b1.reverse == b2.reverse {
-                            continue;
-                        }
-                        let l = e1 + e2 + 1;
-                        let g = groups.entry(l).or_insert(Group {
-                            l,
-                            n: 0,
-                            min_e1: usize::MAX,
-                            max_e1: 0,
-                        });
-                        g.n += 1;
-                        g.min_e1 = g.min_e1.min(e1);
-                        g.max_e1 = g.max_e1.max(e1);
-                    }
-                }
-                i += ie;
-                j += je;
-            }
-        }
-    }
-    groups
-}
-
-/// Why this fragment length cannot be trusted, if it cannot.
-///
-/// Ordered most fundamental first, so the reported reason is the deepest thing
-/// wrong rather than whichever test happened to run last.
-fn refusal(
-    best: &Group,
-    groups: &BTreeMap<usize, Group>,
-    has_rival: bool,
-    (anchor_slack, past_end): (usize, usize),
-    (span_frac, mism_frac): (f32, f32),
-    opts: &Options,
-) -> Option<Reason> {
-    let reason = if best.n < opts.min_support {
-        Reason::LowSupport
-    } else if past_end > opts.max_past_end {
-        Reason::PastEnd
-    } else if anchor_slack > opts.max_anchor_slack {
-        Reason::AnchorSlack
-    } else if span_frac < opts.min_span_frac {
-        Reason::ShortSpan
-    } else if mism_frac > opts.max_mismatch_frac {
-        Reason::HighMismatch
-    } else if has_rival {
-        Reason::AmbiguousL
-    } else {
-        return None;
+    let as_read = |x: &Base| {
+        let s = alns[x.rec].seq[x.seq];
+        if x.reverse { s.complement() } else { s }
     };
-
-    // An indel one mate called and the other did not splits what is really one
-    // group into two, near in length and covering disjoint stretches of R1,
-    // each reaching one read's 3' terminus and neither reaching both. That is
-    // the same refusal either way, so this only renames it -- it can never
-    // cause one -- but "the mates disagree about an indel" is a far more
-    // actionable thing to read in the statistics than "anchor slack".
-    if matches!(reason, Reason::AnchorSlack | Reason::AmbiguousL) {
-        let indel = groups.values().any(|g| {
-            g.l != best.l
-                && g.n >= opts.min_support
-                && g.l.abs_diff(best.l) <= opts.indel_window
-                && (g.max_e1 < best.min_e1 || best.max_e1 < g.min_e1)
-        });
-        if indel {
-            return Some(Reason::IndelDisagreement);
-        }
-    }
-    Some(reason)
+    let (x, y) = (as_read(a), as_read(b));
+    !x.is_empty() && !x.is_ambiguous() && x == y.complement()
 }
 
-/// Write the per-base quality and base edits the compared overlap implies.
-///
-/// Both copies of a doubly-observed base are edited, not just the one that
-/// survives clipping: a caller that ignores the clip and reads both records
-/// should still see the same call at both.
-fn apply_consensus(
-    out: &mut Outcome,
-    alns: &[Aln],
-    r1: &End,
-    r2: &End,
-    cmp: &[(usize, usize, Class)],
-    opts: &Options,
-) {
-    for &(e1, e2, class) in cmp {
-        let (b1, b2) = (*r1.base(e1).unwrap(), *r2.base(e2).unwrap());
-        let (q1, q2) = (alns[b1.rec].qual[b1.seq], alns[b2.rec].qual[b2.seq]);
-        // A record stored without qualities (QUAL `*`) has nothing to combine,
-        // and editing one of its bytes would leave a string that is neither
-        // `*` nor valid. Both copies keep their qualities; a base edit below
-        // still applies, since it does not depend on quality.
-        let unknown = q1 == QUAL_MISSING || q2 == QUAL_MISSING;
-        match class {
-            _ if unknown => {
-                if class == Class::Mismatch && opts.mismatch_base == MismatchBase::SetN {
-                    for b in [&b1, &b2] {
-                        out.plans[b.rec].base_set.push((b.seq, Seq::N));
-                        out.counts.bases_set_n += 1;
-                    }
-                }
-            }
-            Class::Match => match opts.match_qual {
-                MatchQual::None => {}
-                MatchQual::Max => {
-                    let v = q1.max(q2);
-                    set_qual(out, &b1, v, q1);
-                    set_qual(out, &b2, v, q2);
-                }
-                MatchQual::SumCapped => {
-                    let v = (q1.saturating_add(q2)).min(opts.qual_cap);
-                    set_qual(out, &b1, v, q1);
-                    set_qual(out, &b2, v, q2);
-                }
-            },
-            Class::Mismatch => {
-                // The winner is the better-quality base, which is a separate
-                // question from which *end* is kept: a position where the kept
-                // end holds the weaker call is still zeroed.
-                let one_wins = (q1, alns[b1.rec].mapq, false) > (q2, alns[b2.rec].mapq, true);
-                let (win, lose, qw, ql) = if one_wins {
-                    (&b1, &b2, q1, q2)
-                } else {
-                    (&b2, &b1, q2, q1)
-                };
-                match opts.mismatch_qual {
-                    MismatchQual::None => {}
-                    MismatchQual::ZeroBoth => {
-                        set_qual(out, win, 0, qw);
-                        set_qual(out, lose, 0, ql);
-                    }
-                    MismatchQual::ZeroLoser => set_qual(out, lose, 0, ql),
-                    MismatchQual::Subtract => {
-                        set_qual(out, lose, 0, ql);
-                        set_qual(out, win, qw.saturating_sub(ql), qw);
-                    }
-                }
-                if opts.mismatch_base == MismatchBase::SetN {
-                    for b in [&b1, &b2] {
-                        out.plans[b.rec].base_set.push((b.seq, Seq::N));
-                        out.counts.bases_set_n += 1;
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn set_qual(out: &mut Outcome, b: &Base, to: u8, from: u8) {
-    if to == from {
-        return;
-    }
-    if to > from {
-        out.counts.quals_raised += 1;
-    } else {
-        out.counts.quals_lowered += 1;
-    }
-    out.plans[b.rec].qual_set.push((b.seq, to));
-}
-
-/// Mean MAPQ of the covering records over the overlap, and mean base quality.
-/// MAPQ is per base: the overlap frequently sits on a low-MAPQ supplementary,
-/// and using the end's primary MAPQ would invert the choice.
-///
-/// The quality mean is over bases with a known quality and is `None` when
-/// there are none (QUAL `*`). The MAPQ mean is −∞ when the end has no aligned
-/// base in the overlap.
-fn score(end: &End, alns: &[Aln], l: usize, lo: usize, hi: usize, is_r1: bool) -> (f32, Option<f32>) {
-    let (mut m, mut n) = (0f32, 0usize);
-    let (mut q, mut nq) = (0f32, 0usize);
-    for f in lo..hi {
-        let e = if is_r1 { f } else { l - 1 - f };
-        if let Some(b) = end.base(e) {
-            if b.aligned {
-                m += b.mapq as f32;
-                n += 1;
-                let bq = alns[b.rec].qual[b.seq];
-                if bq != QUAL_MISSING {
-                    q += bq as f32;
-                    nq += 1;
-                }
-            }
-        }
-    }
-    if n == 0 {
-        return (f32::NEG_INFINITY, None);
-    }
-    (m / n as f32, (nq > 0).then(|| q / nq as f32))
-}
-
-/// Clip every base at or past end index `from` on one read end.
 /// Clip every base at or past end index `from` on one read end.
 ///
 /// Selection is by which read the record belongs to, not by whether it won any
 /// bases in `build_end`. Two records of one read can claim the same read bases
-/// at a junction the aligner split ambiguously; the consensus needs one winner
-/// per base, but the loser is still in the file still carrying its copy, and a
-/// record wholly contained in another would otherwise keep the overlap the rest
-/// of the read just gave up.
+/// at a junction the aligner split ambiguously; `build_end` keeps one per base,
+/// but the loser is still in the file still carrying its copy, and a record
+/// wholly contained in another would otherwise keep the overlap the rest of the
+/// read just gave up.
 fn clip_end(out: &mut Outcome, alns: &[Aln], is_r1: bool, len: usize, from: usize, opts: &Options) {
     if from >= len {
         return;
@@ -1206,75 +628,8 @@ fn add_clip(p: &mut RecordPlan, a: &Aln, front: usize, back: usize, opts: &Optio
     }
 }
 
-/// Clip a terminal indel off the kept end's 3' terminus.
-///
-/// A terminal insertion or a deletion within a few bases of the end is placed
-/// on almost no evidence, and whichever way it went it moves every base after
-/// it. Cheaper to lose those bases than to call methylation on them.
-fn clean_terminus(out: &mut Outcome, alns: &[Aln], end: &End, opts: &Options) {
-    // The 3'-most record still holding an aligned base.
-    let Some(last) = end.last_aligned else { return };
-    let Some(b) = end.base(last) else { return };
-    let a = &alns[b.rec];
-    if out.plans[b.rec].drop {
-        return;
-    }
-    // `terminal_trim` walks inward from the read's 3' end. On a forward record
-    // that is the CIGAR's tail; on a reverse record the CIGAR is stored
-    // reference-forward, so the read's tail is already the CIGAR's head.
-    let mut ops = a.cigar.clone();
-    if !a.is_reverse {
-        ops.reverse();
-    }
-    let extra = terminal_trim(&ops, opts.terminal_indel_window);
-    if extra == 0 {
-        return;
-    }
-    let (f, k) = (out.plans[b.rec].clip_front, out.plans[b.rec].clip_back);
-    if a.is_reverse {
-        add_clip(&mut out.plans[b.rec], a, f + extra, 0, opts);
-    } else {
-        add_clip(&mut out.plans[b.rec], a, 0, k + extra, opts);
-    }
-}
-
-/// Aligned query bases to remove so that no indel remains within `window`
-/// matched bases of the terminus. `ops` runs inward from the 3' end.
-fn terminal_trim(ops: &[CigarOp], window: usize) -> usize {
-    let (mut m, mut run, mut best) = (0usize, 0usize, 0usize);
-    for op in ops {
-        match *op {
-            CigarOp::H(_) | CigarOp::S(_) => {}
-            CigarOp::M(n) => {
-                let take = (n as usize).min(window - m);
-                m += take;
-                run += take;
-                if m >= window {
-                    break;
-                }
-            }
-            CigarOp::I(n) => {
-                run += n as usize;
-                best = run;
-            }
-            CigarOp::D(n) | CigarOp::N(n) => {
-                let _ = n;
-                best = run;
-            }
-            CigarOp::P(_) => {}
-        }
-    }
-    best
-}
-
-/// Apply the unresolved policy and total up the plans.
-fn finish(out: &mut Outcome, alns: &[Aln], opts: &Options) {
-    if matches!(out.verdict, Verdict::Unresolved { .. }) && opts.on_unresolved == Unresolved::Drop {
-        for p in out.plans.iter_mut() {
-            p.drop = true;
-        }
-    }
-
+/// Promote a survivor for a dropped primary, and total up the plans.
+fn finish(out: &mut Outcome, alns: &[Aln]) {
     // A read whose primary was dropped hands its place to the 5'-most survivor,
     // so the read keeps exactly one primary line (see `overlap_apply::graft`).
     for want_r1 in [true, false] {
@@ -1295,12 +650,6 @@ fn finish(out: &mut Outcome, alns: &[Aln], opts: &Options) {
         }
     }
 
-    for p in out.plans.iter_mut() {
-        p.qual_set.sort_unstable();
-        p.qual_set.dedup();
-        p.base_set.sort_unstable();
-        p.base_set.dedup();
-    }
     for p in &out.plans {
         // Hard-clipped bases are a subset of clipped ones, counted per side:
         // a record can be soft-clipped at one end and hard-clipped at the other.
@@ -1476,117 +825,53 @@ fn merge(ops: &[CigarOp]) -> Vec<CigarOp> {
 
 /// Run-level totals, written beside the output BAM.
 ///
-/// Two reasons this is worth a file rather than a line on stderr. It is the
-/// only record of how much evidence the step removed, which a reviewer will
-/// eventually ask for; and it is the first thing to look at when a concordance
-/// check disagrees with another caller by a fraction of a percent.
+/// The only record of how much this step removed, which a reviewer will
+/// eventually ask for.
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
     pub templates: u64,
-    pub templates_touched: u64,
-    pub no_overlap: u64,
     pub resolved: u64,
-    pub unresolved: [u64; 8],
-    pub kept_r1: u64,
-    pub kept_r2: u64,
+    pub no_overlap: u64,
+    pub inconsistent_length: u64,
     pub totals: Counts,
-    pub overlap_len: BTreeMap<usize, u64>,
-    pub fragment_len: BTreeMap<usize, u64>,
+    /// Records kept aligned and QC-flagged under `--contained flag` instead of being dropped.
+    pub records_flagged_contained: u64,
 }
 
 impl Stats {
     pub fn add(&mut self, out: &Outcome) {
         self.templates += 1;
-        let c = &out.counts;
-        if c.bases_clipped > 0
-            || c.quals_raised > 0
-            || c.quals_lowered > 0
-            || c.bases_set_n > 0
-            || c.records_dropped > 0
-        {
-            self.templates_touched += 1;
-        }
         match &out.verdict {
-            Verdict::NoOverlap { .. } => self.no_overlap += 1,
-            Verdict::Resolved(r) => {
-                self.resolved += 1;
-                if r.kept_r1 {
-                    self.kept_r1 += 1;
-                } else {
-                    self.kept_r2 += 1;
-                }
-                *self.overlap_len.entry(r.overlap).or_default() += 1;
-                *self.fragment_len.entry(r.l).or_default() += 1;
-            }
-            Verdict::Unresolved { reason, .. } => {
-                let i = Reason::ALL.iter().position(|r| r == reason).unwrap();
-                self.unresolved[i] += 1;
-            }
+            Verdict::NoOverlap => self.no_overlap += 1,
+            Verdict::Resolved(_) => self.resolved += 1,
+            Verdict::InconsistentLength => self.inconsistent_length += 1,
         }
-
-        let t = &mut self.totals;
-        t.positions_compared += c.positions_compared;
-        t.positions_match += c.positions_match;
-        t.positions_mismatch += c.positions_mismatch;
-        t.positions_unpaired += c.positions_unpaired;
-        t.positions_ambiguous += c.positions_ambiguous;
+        let (t, c) = (&mut self.totals, &out.counts);
         t.bases_clipped += c.bases_clipped;
         t.bases_hard_clipped += c.bases_hard_clipped;
-        t.quals_raised += c.quals_raised;
-        t.quals_lowered += c.quals_lowered;
-        t.bases_set_n += c.bases_set_n;
         t.records_dropped += c.records_dropped;
     }
 
-    /// Tidy three-column TSV: one row shape for scalars and histograms alike,
-    /// so it loads with a single `read_csv` and groups by `section`.
+    /// Tidy three-column TSV, so it loads with a single `read_csv`.
     pub fn to_tsv(&self) -> String {
         let mut s = String::from("section\tkey\tvalue\n");
         let t = &self.totals;
-        let row = |s: &mut String, sec: &str, k: &str, v: u64| {
-            s.push_str(&format!("{sec}\t{k}\t{v}\n"));
-        };
-
-        row(&mut s, "counts", "templates", self.templates);
-        row(&mut s, "counts", "templates_touched", self.templates_touched);
-        row(&mut s, "counts", "no_overlap", self.no_overlap);
-        row(&mut s, "counts", "resolved", self.resolved);
-        row(&mut s, "counts", "kept_r1", self.kept_r1);
-        row(&mut s, "counts", "kept_r2", self.kept_r2);
-        for (i, r) in Reason::ALL.iter().enumerate() {
-            row(&mut s, "unresolved", r.as_str(), self.unresolved[i]);
-        }
-        row(&mut s, "counts", "positions_compared", t.positions_compared);
-        row(&mut s, "counts", "positions_match", t.positions_match);
-        row(&mut s, "counts", "positions_mismatch", t.positions_mismatch);
-        row(&mut s, "counts", "positions_unpaired", t.positions_unpaired);
-        row(&mut s, "counts", "positions_ambiguous", t.positions_ambiguous);
-        row(&mut s, "counts", "bases_clipped", t.bases_clipped);
-        row(&mut s, "counts", "bases_hard_clipped", t.bases_hard_clipped);
-        row(&mut s, "counts", "quals_raised", t.quals_raised);
-        row(&mut s, "counts", "quals_lowered", t.quals_lowered);
-        row(&mut s, "counts", "bases_set_n", t.bases_set_n);
-        row(&mut s, "counts", "records_dropped", t.records_dropped);
-
-        // Rates, so the file answers "how much did this change?" without
-        // arithmetic. Integer per-million: no floats, no locale, no rounding
-        // argument in a file meant for a methods section.
-        let ppm = |num: u64, den: u64| if den == 0 { 0 } else { num * 1_000_000 / den };
-        let unresolved: u64 = self.unresolved.iter().sum();
-        row(&mut s, "rate_ppm", "templates_touched", ppm(self.templates_touched, self.templates));
-        row(&mut s, "rate_ppm", "resolved_of_templates", ppm(self.resolved, self.templates));
-        row(&mut s, "rate_ppm", "unresolved_of_templates", ppm(unresolved, self.templates));
-        row(&mut s, "rate_ppm", "mismatch_of_compared", ppm(t.positions_mismatch, t.positions_compared));
-
-        for (k, v) in &self.overlap_len {
-            row(&mut s, "overlap_len", &k.to_string(), *v);
-        }
-        for (k, v) in &self.fragment_len {
-            row(&mut s, "fragment_len", &k.to_string(), *v);
+        for (k, v) in [
+            ("templates", self.templates),
+            ("resolved", self.resolved),
+            ("no_overlap", self.no_overlap),
+            ("inconsistent_length", self.inconsistent_length),
+            ("bases_clipped", t.bases_clipped),
+            ("bases_hard_clipped", t.bases_hard_clipped),
+            ("records_dropped", t.records_dropped),
+            ("records_flagged_contained", self.records_flagged_contained),
+        ] {
+            s.push_str(&format!("counts\t{k}\t{v}\n"));
         }
         s
     }
 }
+
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -1769,7 +1054,6 @@ mod tests_support {
                     tid: sites[0].tid,
                     pos,
                     cigar: c,
-                    qual: vec![30; seq.len()],
                     seq,
                 });
                 k = j;
@@ -1814,6 +1098,12 @@ mod tests {
             ref v => panic!("expected a resolution, got {v:?}"),
         }
     }
+    fn r1_keeps() -> Options {
+        Options { keep: Keep::R1, ..Default::default() }
+    }
+    fn r2_keeps() -> Options {
+        Options { keep: Keep::R2, ..Default::default() }
+    }
 
     // ---- input ordering ----------------------------------------------------
 
@@ -1848,7 +1138,7 @@ mod tests {
         );
     }
 
-    // ---- coordinate systems (spec tests 1, 3, 11, 12) ----------------------
+    // ---- coordinate systems ------------------------------------------------
 
     #[test]
     fn read_length_is_the_whole_read_under_either_clip_convention() {
@@ -1863,14 +1153,12 @@ mod tests {
 
     #[test]
     fn read_length_counts_bases_that_align_to_neither_side_of_a_junction() {
-        // Spec test 3. A few bases of reconstructed junction sequence align
-        // nowhere and sit in a query gap between the two records. Counting only
-        // aligned bases would shorten the read and shift every fragment index
-        // past the junction.
+        // A few bases of reconstructed junction sequence align nowhere and sit
+        // in a query gap between the two records. Counting only aligned bases
+        // would shorten the read and shift every end index past the junction.
         let a = Aln {
             id: 0, is_r1: true, is_reverse: false, is_supplementary: false, mapq: 60,
             tid: 0, pos: 100, cigar: cig("70M5S75H"), seq: vec![Seq::A; 75],
-            qual: vec![30; 75],
         };
         assert_eq!(a.read_length(), 150, "the 5 unaligned junction bases still count");
         assert_eq!(a.query_len(), 70, "but they are not aligned");
@@ -1879,11 +1167,11 @@ mod tests {
 
     #[test]
     fn end_index_inverts_on_a_reverse_record() {
-        // Spec test 11. SEQ is reference-forward, so on a reverse record the
-        // base sequenced first sits at the far end of SEQ.
+        // SEQ is reference-forward, so on a reverse record the base sequenced
+        // first sits at the far end of SEQ.
         let f = Aln {
             id: 0, is_r1: true, is_reverse: false, is_supplementary: false, mapq: 60,
-            tid: 0, pos: 0, cigar: cig("20H30M"), seq: vec![Seq::A; 30], qual: vec![30; 30],
+            tid: 0, pos: 0, cigar: cig("20H30M"), seq: vec![Seq::A; 30],
         };
         assert_eq!(f.end_index(0), 20);
         assert_eq!(f.end_index(29), 49);
@@ -1894,55 +1182,50 @@ mod tests {
 
     #[test]
     fn hard_clipped_bases_count_toward_the_read_length() {
-        // Spec test 12. H is absent from SEQ but present in the read, and it is
-        // the only thing that says where a supplementary's bases sit.
+        // H is absent from SEQ but present in the read, and it is the only
+        // thing that says where a supplementary's bases sit.
         let a = Aln {
             id: 0, is_r1: true, is_reverse: false, is_supplementary: true, mapq: 60,
-            tid: 0, pos: 500, cigar: cig("70H80M"), seq: vec![Seq::C; 80], qual: vec![30; 80],
+            tid: 0, pos: 500, cigar: cig("70H80M"), seq: vec![Seq::C; 80],
         };
         assert_eq!(a.read_length(), 150);
         assert_eq!(a.end_index(0), 70, "its first base is the read's 71st");
     }
 
-    // ---- the estimator (spec tests 1, 2) ----------------------------------
+    // ---- finding the overlap -----------------------------------------------
 
     #[test]
-    fn a_plain_overlapping_pair_recovers_the_fragment_length() {
-        // Spec test 1. 120bp molecule, 80bp reads: a 40bp overlap.
+    fn a_plain_overlap_is_clipped_from_the_copy_of_r1s_last_base() {
+        // 118bp molecule, 80bp reads: a 42bp overlap.
         let mol = molecule(&[seg(0, 1000, true, A80), seg(0, 1080, true, &B80[..40])]);
         assert_eq!(mol.len(), 118);
         let alns = sequence(&mol, 80, 80);
-        let out = plan(&alns, &Options::default());
-        let r = resolved(&out);
-        assert_eq!(r.l, 118, "the molecule's own length, recovered from the mates");
+        let r = resolved(&plan(&alns, &r1_keeps()));
+        assert_eq!(r.l, 118, "the molecule's own length");
         assert_eq!(r.overlap, 80 + 80 - 118);
-        assert_eq!(r.mismatches, 0);
+        assert!(r.kept_r1);
     }
 
     #[test]
     fn mates_that_do_not_meet_are_left_alone() {
-        // Spec test 2. A 400bp molecule read 80bp from each end.
         let segs = [seg(0, 1000, true, A80), seg(0, 2000, true, B80)];
-        let mol = molecule(&segs);
-        let alns = sequence(&mol, 40, 40);
-        let out = plan(&alns, &Options::default());
-        assert!(matches!(out.verdict, Verdict::NoOverlap { .. }), "{:?}", out.verdict);
+        let alns = sequence(&molecule(&segs), 40, 40);
+        let out = plan(&alns, &r1_keeps());
+        assert_eq!(out.verdict, Verdict::NoOverlap);
         assert!(out.plans.iter().all(|p| p.is_empty()));
     }
 
     #[test]
     fn a_chimera_overlapping_across_its_junction_is_resolved() {
-        // Spec test 4. The two ends meet at the ligation junction itself, so
-        // the overlap spans both loci. Reference-interval intersection sees
-        // nothing here worth resolving on one of the two contigs.
+        // The overlap spans the ligation junction, so it lies on two loci.
+        // Reference-interval intersection sees nothing worth resolving on
+        // either contig alone.
         let mol = molecule(&[seg(0, 1000, true, &A80[..60]), seg(1, 5000, true, &B80[..60])]);
         let alns = sequence(&mol, 80, 80);
         assert!(alns.len() >= 3, "the junction should split at least one read");
-        let out = plan(&alns, &Options::default());
-        let r = resolved(&out);
+        let r = resolved(&plan(&alns, &r1_keeps()));
         assert_eq!(r.l, 120);
         assert_eq!(r.overlap, 40);
-        assert_eq!(r.mismatches, 0, "fragment indices line up across the junction");
     }
 
     #[test]
@@ -1951,155 +1234,101 @@ mod tests {
         // orientation flips, and the pairing rule -- that the two mates'
         // records disagree about strand -- has to keep holding.
         let mol = molecule(&[seg(0, 1000, true, &A80[..60]), seg(1, 5000, false, &B80[..60])]);
-        let alns = sequence(&mol, 80, 80);
-        let out = plan(&alns, &Options::default());
-        let r = resolved(&out);
+        let r = resolved(&plan(&sequence(&mol, 80, 80), &r1_keeps()));
         assert_eq!(r.l, 120);
-        assert_eq!(r.mismatches, 0);
+        assert_eq!(r.overlap, 40);
     }
 
     #[test]
     fn a_sheared_self_circle_is_an_ordinary_short_chimera() {
-        // Spec test 5. A self-ligated restriction fragment, sheared at an
-        // interior point, reads p->b, junction, a->p: a circular permutation
-        // with every base present exactly once. No special case, no rejection.
-        let mol = molecule(&[
-            seg(0, 1040, true, &A80[40..]),  // p -> b
-            seg(0, 1000, true, &A80[..40]),  // a -> p
-        ]);
+        // A self-ligated restriction fragment, sheared at an interior point,
+        // reads p->b, junction, a->p: a circular permutation with every base
+        // present exactly once.
+        let mol = molecule(&[seg(0, 1040, true, &A80[40..]), seg(0, 1000, true, &A80[..40])]);
         assert_eq!(mol.len(), 78);
-        let alns = sequence(&mol, 60, 60);
-        let out = plan(&alns, &Options::default());
-        let r = resolved(&out);
-        assert_eq!(r.l, 78, "resolved normally: {:?}", out.verdict);
+        let r = resolved(&plan(&sequence(&mol, 60, 60), &r1_keeps()));
+        assert_eq!(r.l, 78);
         assert_eq!(r.overlap, 42);
-        assert_eq!(r.mismatches, 0);
     }
 
     #[test]
-    fn a_two_copy_molecule_resolves_on_the_true_group_not_the_decoy() {
-        // Spec test 6, and the expectation there was wrong. Same-fragment
-        // ligation between sister chromatids gives a molecule holding one locus
-        // twice, which does throw off a decoy group -- but that group pairs
-        // R1's first copy against R2's second, and those sit at opposite ends
-        // of their reads, so it lands nowhere near either 3' terminus. The
-        // anchor test discards it and the true length is recovered. Rejecting
-        // on the decoy's size would have thrown away a usable read.
-        let mol = molecule(&[seg(0, 1000, true, A80), seg(0, 1000, true, A80)]);
-        assert_eq!(mol.len(), 156);
-        let alns = sequence(&mol, 120, 120);
-        let out = plan(&alns, &Options::default());
-        let r = resolved(&out);
-        assert_eq!(r.l, 156, "the decoy at L=78 must lose: {:?}", out.verdict);
-        assert_eq!(r.overlap, 84);
-        assert_eq!(r.mismatches, 0, "the true group pairs matching molecule bases");
-    }
-
-    #[test]
-    fn a_two_copy_molecule_with_no_real_overlap_invents_none() {
-        // Two copies of a 25 bp locus, read 20 bp from one end and 26 bp from
-        // the other. The reads do not meet: R1 sits inside copy 1 and R2 runs
-        // from copy 1's tail through the whole of copy 2. But R1's bases match
-        // R2's reading of copy 2, and those pairs all agree on a length of 25,
-        // reach R1's 3' end exactly, and span everything they claim to. Every
-        // gate that looks at the candidates alone lets this through.
-        //
-        // What refuses it is that a 25-base molecule cannot have 26 aligned
-        // bases on one of its reads. The length contradicts its own evidence.
-        let unit = &A80[..25];
-        let mol = molecule(&[seg(0, 1000, true, unit), seg(0, 1000, true, unit)]);
-        assert_eq!(mol.len(), 50);
-        let alns = sequence(&mol, 20, 26);
-        let out = plan(&alns, &Options::default());
-        match out.verdict {
-            Verdict::Unresolved { reason, .. } => assert_eq!(reason, Reason::PastEnd),
-            Verdict::NoOverlap { .. } => {}
-            ref v => panic!("no overlap exists here, so nothing may be merged: {v:?}"),
-        }
-        assert!(out.plans.iter().all(|p| p.is_empty()), "{:?}", out.plans);
-
-        // The same guard must stay silent on a genuinely short fragment, where
-        // the bases past the molecule are adapter and do not align.
+    fn read_through_clips_all_of_r2() {
+        // A 40bp molecule read 60bp from each end: 20 bases of unaligned
+        // adapter at each read's 3' end. R2 read nothing R1 did not, so all of
+        // it goes, and R1 keeps its adapter soft-clipped as the aligner left it.
         let short = molecule(&[seg(0, 2000, true, &A80[..40])]);
         let mut alns = sequence(&short, 40, 40);
         for a in alns.iter_mut() {
-            // 20 bases of unaligned adapter on the 3' end of each read
             a.cigar = if a.is_reverse { cig("20S40M") } else { cig("40M20S") };
             a.seq.extend(std::iter::repeat(Seq::A).take(20));
-            a.qual.extend(std::iter::repeat(30u8).take(20));
             if a.is_reverse {
                 a.seq.rotate_right(20);
-                a.qual.rotate_right(20);
             }
         }
-        let out = plan(&alns, &Options::default());
-        assert_eq!(resolved(&out).l, 40, "read-through must still resolve: {:?}", out.verdict);
-    }
-
-    #[test]
-    fn a_short_true_overlap_beats_a_long_spurious_one() {
-        // Spec test 9, and the case that rules out the mode and the median. The
-        // molecule visits one locus twice; the decoy group is 30 pairs wide and
-        // the true overlap is 8. Any central-tendency statistic picks the decoy.
-        let mol = molecule(&[
-            seg(0, 1000, true, &A80[..30]),
-            seg(1, 5000, true, B80),
-            seg(0, 1000, true, &A80[..30]),
-        ]);
-        let l = mol.len();
-        assert_eq!(l, 138);
-        let alns = sequence(&mol, 73, 73);
-        let out = plan(&alns, &Options::default());
+        let out = plan(&alns, &r1_keeps());
         let r = resolved(&out);
-        assert_eq!(r.l, 138, "the 30-pair decoy must lose to the 8-pair truth");
-        assert_eq!(r.overlap, 8);
+        assert_eq!(r.l, 40);
+        assert_eq!(r.overlap, 60, "the whole of R2");
+        let r2 = alns.iter().find(|a| !a.is_r1).unwrap();
+        assert!(find(&out, r2.id).drop);
+        let r1 = alns.iter().find(|a| a.is_r1).unwrap();
+        assert!(find(&out, r1.id).is_empty());
+    }
+
+    /// R1's last `n` bases soft-clipped, as an aligner does with a junction
+    /// tail. The single R1 record is forward, so they are the CIGAR's tail.
+    fn clip_r1_tail(alns: &mut [Aln], n: usize) -> usize {
+        let i = alns.iter().position(|a| a.is_r1).unwrap();
+        assert!(!alns[i].is_reverse);
+        let len = alns[i].seq.len();
+        alns[i].cigar = cig(&format!("{}M{}S", len - n, n));
+        i
     }
 
     #[test]
-    fn mates_disagreeing_about_an_indel_are_refused_and_named() {
-        // R2 carries a deletion R1 does not, so positions before it imply one
-        // fragment length and positions after it imply another. Neither group
-        // reaches both 3' termini. Merging on either would misplace half the
-        // overlap, so the template is passed through untouched -- and the
-        // statistics say why.
-        let mol = molecule(&[seg(0, 1000, true, A80), seg(0, 1078, true, &B80[..20])]);
+    fn the_edge_is_carried_through_r1s_clipped_tail() {
+        // 78bp molecule, 60bp reads: the overlap is fragment bases 18..59.
+        let mol = molecule(&[seg(0, 1000, true, A80)]);
         let mut alns = sequence(&mol, 60, 60);
-        let r2 = alns.iter_mut().find(|a| !a.is_r1).unwrap();
-        r2.cigar = cig("10M1D49M");
-        let out = plan(&alns, &Options::default());
-        match out.verdict {
-            Verdict::Unresolved { reason, .. } => {
-                assert_eq!(reason, Reason::IndelDisagreement, "{:?}", out.verdict)
-            }
-            ref v => panic!("expected a refusal, got {v:?}"),
-        }
-        assert!(out.plans.iter().all(|p| p.is_empty()), "pass means untouched");
+        clip_r1_tail(&mut alns, 10);
+        // R1's last aligned base is now fragment base 49, but bases 50..59 are
+        // still copies of R2's, so the clip still starts at the copy of R1's
+        // last base.
+        let r = resolved(&plan(&alns, &r1_keeps()));
+        assert_eq!(r.l, 78);
+        assert_eq!(r.overlap, 42);
     }
 
     #[test]
-    fn too_little_support_is_refused_rather_than_guessed() {
+    fn a_disagreement_in_the_clipped_tail_stops_the_edge_there() {
+        // As above, with a sequencing error at R1's fragment base 55. The step
+        // stops before it, so R2 keeps its copies of fragment bases 55..59.
+        // Their R1 copies are clipped and give no calls, so nothing is counted
+        // twice.
         let mol = molecule(&[seg(0, 1000, true, A80)]);
-        let alns = sequence(&mol, 45, 45);
-        let opts = Options { min_support: 50, ..Default::default() };
-        let out = plan(&alns, &opts);
-        match out.verdict {
-            Verdict::Unresolved { reason, .. } => assert_eq!(reason, Reason::LowSupport),
-            ref v => panic!("expected a refusal, got {v:?}"),
-        }
+        let mut alns = sequence(&mol, 60, 60);
+        let i = clip_r1_tail(&mut alns, 10);
+        alns[i].seq[55] = if alns[i].seq[55] == Seq::A { Seq::C } else { Seq::A };
+        let r = resolved(&plan(&alns, &r1_keeps()));
+        assert_eq!(r.overlap, 37);
     }
 
     #[test]
-    fn a_refusal_can_be_told_to_discard_the_template() {
-        let mol = molecule(&[seg(0, 1000, true, A80)]);
-        let alns = sequence(&mol, 45, 45);
-        let opts =
-            Options { min_support: 50, on_unresolved: Unresolved::Drop, ..Default::default() };
-        let out = plan(&alns, &opts);
-        assert!(out.plans.iter().all(|p| p.drop));
+    fn a_locus_read_twice_can_cost_r2_bases_only_it_read() {
+        // A known limit. The molecule holds one locus twice (sister chromatids
+        // ligated end to end). R2's first base is the last base of copy 2,
+        // which R1 also read, in copy 1, so it is pairable and the whole of R2
+        // is clipped -- though R2's first 36 bases are ones R1 never read.
+        // Bases are lost; none is counted twice.
+        let mol = molecule(&[seg(0, 1000, true, A80), seg(0, 1000, true, A80)]);
+        assert_eq!(mol.len(), 156);
+        let alns = sequence(&mol, 120, 120);
+        let r = resolved(&plan(&alns, &r1_keeps()));
+        assert_eq!(r.overlap, 120, "the true overlap is 84");
     }
 
     #[test]
-    fn records_disagreeing_about_the_read_length_are_refused() {
+    fn records_disagreeing_about_the_read_length_are_left_alone() {
         // One end must hold two records for them to disagree at all, so this
         // needs a chimera: the junction splits R1, and then one half claims a
         // read length the other half contradicts.
@@ -2108,169 +1337,20 @@ mod tests {
         let first = alns.iter().position(|a| a.is_r1).unwrap();
         assert_eq!(alns.iter().filter(|a| a.is_r1).count(), 2);
         alns[first].cigar = cig("40M");
-        let out = plan(&alns, &Options::default());
-        match out.verdict {
-            Verdict::Unresolved { reason, .. } => {
-                assert_eq!(reason, Reason::InconsistentLength)
-            }
-            ref v => panic!("expected a refusal, got {v:?}"),
-        }
-    }
-
-    // ---- consensus ---------------------------------------------------------
-
-    #[test]
-    fn agreement_sums_the_qualities_up_to_the_cap() {
-        let mol = molecule(&[seg(0, 1000, true, A80)]);
-        let alns = sequence(&mol, 60, 60);
-        let out = plan(&alns, &Options::default());
-        let r = resolved(&out);
-        assert_eq!(r.overlap, 42);
-        // Q30 and Q30 agreeing: capped at 40, not 60, because the two are the
-        // same molecule and their errors are not independent.
-        let touched: Vec<u8> =
-            out.plans.iter().flat_map(|p| p.qual_set.iter().map(|x| x.1)).collect();
-        assert!(!touched.is_empty());
-        assert!(touched.iter().all(|&q| q == 40), "{touched:?}");
+        let out = plan(&alns, &r1_keeps());
+        assert_eq!(out.verdict, Verdict::InconsistentLength);
+        assert!(out.plans.iter().all(|p| p.is_empty()));
     }
 
     #[test]
-    fn a_disagreement_zeroes_the_loser_and_docks_the_winner() {
+    fn a_single_ended_template_is_left_alone() {
         let mol = molecule(&[seg(0, 1000, true, A80)]);
-        let mut alns = sequence(&mol, 60, 60);
-        // Break one base on R2, inside the overlap, and make it the weaker call.
-        let r2 = alns.iter().position(|a| !a.is_r1).unwrap();
-        alns[r2].seq[5] = if alns[r2].seq[5] == Seq::A { Seq::C } else { Seq::A };
-        alns[r2].qual[5] = 20;
-        let out = plan(&alns, &Options::default());
-        let r = resolved(&out);
-        assert_eq!(r.mismatches, 1, "{:?}", out.verdict);
-        let p2 = find(&out, alns[r2].id);
-        assert!(p2.qual_set.contains(&(5, 0)), "the weaker call is zeroed: {p2:?}");
-        // And the winner is reduced by the quality of what it beat: 30 - 20.
-        let r1 = alns.iter().position(|a| a.is_r1).unwrap();
-        let p1 = find(&out, alns[r1].id);
-        assert!(
-            p1.qual_set.iter().any(|&(_, q)| q == 10),
-            "winner docked by the loser's quality: {p1:?}"
-        );
-    }
-
-    #[test]
-    fn a_transition_is_a_mismatch_like_any_other() {
-        // A C/T difference is a disagreement like any other. Conversion and
-        // amplification both happen before the molecule reaches the sequencer,
-        // so the two strands the mates read are complements by construction and
-        // report the same base at an overlapping position whatever the
-        // conversion state was. A difference there is an error in one of them.
-        let mol = molecule(&[seg(0, 1000, true, A80)]);
-        let mut alns = sequence(&mol, 60, 60);
-        let r2 = alns.iter().position(|a| !a.is_r1).unwrap();
-        let c = alns[r2].seq.iter().position(|&b| b == Seq::C).unwrap();
-        alns[r2].seq[c] = Seq::T;
-        let out = plan(&alns, &Options::default());
-        assert_eq!(resolved(&out).mismatches, 1);
-        let p2 = find(&out, alns[r2].id);
-        assert!(
-            p2.qual_set.iter().any(|&(i, q)| i == c && q == 0),
-            "the weaker call is zeroed like any other disagreement: {p2:?}"
-        );
-    }
-
-    #[test]
-    fn too_many_real_mismatches_refuse_the_merge() {
-        let mol = molecule(&[seg(0, 1000, true, A80)]);
-        let mut alns = sequence(&mol, 60, 60);
-        let r2 = alns.iter().position(|a| !a.is_r1).unwrap();
-        for i in 0..30 {
-            alns[r2].seq[i] = match alns[r2].seq[i] {
-                Seq::A => Seq::C,
-                Seq::C => Seq::A,
-                Seq::G => Seq::T,
-                _ => Seq::G,
-            };
-        }
-        let out = plan(&alns, &Options::default());
-        match out.verdict {
-            Verdict::Unresolved { reason, .. } => assert_eq!(reason, Reason::HighMismatch),
-            ref v => panic!("expected a refusal, got {v:?}"),
-        }
-    }
-
-    #[test]
-    fn the_disagreement_policies_are_all_reachable() {
-        let mol = molecule(&[seg(0, 1000, true, A80)]);
-        let build = || {
-            let mut a = sequence(&mol, 60, 60);
-            let r2 = a.iter().position(|x| !x.is_r1).unwrap();
-            a[r2].seq[5] = match a[r2].seq[5] {
-                Seq::A => Seq::C,
-                Seq::C => Seq::A,
-                Seq::G => Seq::T,
-                _ => Seq::G,
-            };
-            a[r2].qual[5] = 20;
-            (a, r2)
-        };
-        let (a, r2) = build();
-        let o = plan(&a, &Options { mismatch_qual: MismatchQual::None, ..Default::default() });
-        assert!(find(&o, a[r2].id).qual_set.iter().all(|&(i, _)| i != 5));
-
-        let (a, r2) = build();
-        let o = plan(&a, &Options { mismatch_qual: MismatchQual::ZeroBoth, ..Default::default() });
-        assert!(find(&o, a[r2].id).qual_set.contains(&(5, 0)));
-
-        let (a, r2) = build();
-        let o = plan(&a, &Options { mismatch_base: MismatchBase::SetN, ..Default::default() });
-        assert!(find(&o, a[r2].id).base_set.contains(&(5, Seq::N)));
-
-        let (a, _) = build();
-        let o = plan(&a, &Options { match_qual: MatchQual::None, ..Default::default() });
-        let raised = o.plans.iter().flat_map(|p| &p.qual_set).filter(|&&(_, q)| q > 30).count();
-        assert_eq!(raised, 0, "no agreement boost when it is switched off");
-    }
-
-    #[test]
-    fn an_ambiguous_base_is_neither_a_match_nor_a_mismatch() {
-        let mol = molecule(&[seg(0, 1000, true, A80)]);
-        let mut alns = sequence(&mol, 60, 60);
-        let r2 = alns.iter().position(|a| !a.is_r1).unwrap();
-        alns[r2].seq[5] = Seq::N;
-        let out = plan(&alns, &Options::default());
-        let r = resolved(&out);
-        assert_eq!(r.mismatches, 0);
-        assert_eq!(out.counts.positions_ambiguous, 1);
+        let alns: Vec<Aln> = sequence(&mol, 60, 60).into_iter().filter(|a| a.is_r1).collect();
+        let out = plan(&alns, &r1_keeps());
+        assert!(out.plans.iter().all(|p| p.is_empty()));
     }
 
     // ---- clipping ----------------------------------------------------------
-
-    #[test]
-    fn exactly_one_end_gives_up_the_overlap() {
-        let mol = molecule(&[seg(0, 1000, true, A80)]);
-        let mut alns = sequence(&mol, 60, 60);
-        // Make R2 clearly the weaker end so the choice is not a coin flip.
-        for a in alns.iter_mut().filter(|a| !a.is_r1) {
-            a.mapq = 10;
-            a.qual.iter_mut().for_each(|q| *q = 15);
-        }
-        let out = plan(&alns, &Options::default());
-        let r = resolved(&out);
-        assert!(r.kept_r1, "the better-scoring end keeps its copy");
-        let clipped: usize = out
-            .plans
-            .iter()
-            .filter(|p| alns.iter().any(|a| a.id == p.id && !a.is_r1))
-            .map(|p| p.clip_front + p.clip_back)
-            .sum();
-        assert_eq!(clipped, r.overlap, "R2 gives up exactly the overlap");
-        let kept: usize = out
-            .plans
-            .iter()
-            .filter(|p| alns.iter().any(|a| a.id == p.id && a.is_r1))
-            .map(|p| p.clip_front + p.clip_back)
-            .sum();
-        assert_eq!(kept, 0, "and R1 keeps all of its alignment");
-    }
 
     #[test]
     fn the_discarded_copy_is_clipped_from_the_reads_own_three_prime_end() {
@@ -2278,61 +1358,42 @@ mod tests {
         // Clipping the wrong side would remove the contact anchor and shift POS
         // by the width of the overlap.
         let mol = molecule(&[seg(0, 1000, true, A80)]);
-        let mut alns = sequence(&mol, 60, 60);
-        for a in alns.iter_mut().filter(|a| !a.is_r1) {
-            a.mapq = 10;
-        }
-        let out = plan(&alns, &Options { keep: Keep::R1, ..Default::default() });
+        let alns = sequence(&mol, 60, 60);
+        let out = plan(&alns, &r1_keeps());
         let r2 = alns.iter().find(|a| !a.is_r1).unwrap();
         assert!(r2.is_reverse);
         let p = find(&out, r2.id);
         assert_eq!(p.clip_back, 0);
         assert_eq!(p.clip_front, resolved(&out).overlap);
+        let r1 = alns.iter().find(|a| a.is_r1).unwrap();
+        assert!(find(&out, r1.id).is_empty(), "R1 keeps all of its alignment");
     }
 
     #[test]
     fn keeping_r2_instead_clips_r1() {
         let mol = molecule(&[seg(0, 1000, true, A80)]);
         let alns = sequence(&mol, 60, 60);
-        let out = plan(&alns, &Options { keep: Keep::R2, ..Default::default() });
+        let out = plan(&alns, &r2_keeps());
+        let r = resolved(&out);
+        assert!(!r.kept_r1);
+        assert_eq!(r.l, 78);
         let r1 = alns.iter().find(|a| a.is_r1).unwrap();
         let p = find(&out, r1.id);
-        assert_eq!(p.clip_back, resolved(&out).overlap, "R1 is forward: clip its tail");
+        assert_eq!(p.clip_back, r.overlap, "R1 is forward: clip its tail");
         assert_eq!(p.clip_front, 0);
     }
 
     #[test]
-    fn the_covering_records_mapq_decides_not_the_primarys() {
-        // The overlap sits on a supplementary. Scoring on the end's primary
-        // MAPQ would read the wrong number and invert the choice.
-        let mol = molecule(&[seg(0, 1000, true, &A80[..60]), seg(1, 5000, true, &B80[..60])]);
-        let mut alns = sequence(&mol, 80, 80);
-        // The overlap is [40, 80): on R1 that is its chr1 supplementary.
-        for a in alns.iter_mut() {
-            a.mapq = if a.is_supplementary { 1 } else { 60 };
-        }
-        let out = plan(&alns, &Options::default());
-        let r = resolved(&out);
-        // Both ends' overlap bases sit on supplementaries here, so the scores
-        // tie and R1 keeps it -- but the point is that neither end scored 60.
-        assert_eq!(r.overlap, 40);
-        assert!(r.kept_r1);
-    }
-
-    #[test]
     fn a_record_wholly_inside_the_overlap_is_dropped_not_clipped_to_nothing() {
-        // Spec test 8. R2's 3'-most supplementary lies entirely in the overlap.
+        // R2's 3'-most supplementary lies entirely in the overlap.
         let mol = molecule(&[
             seg(0, 1000, true, &A80[..70]),
             seg(1, 5000, true, &B80[..20]),
             seg(2, 9000, true, &A80[..70]),
         ]);
         let alns = sequence(&mol, 100, 100);
-        let out = plan(&alns, &Options { keep: Keep::R1, ..Default::default() });
-        let r = resolved(&out);
-        assert_eq!(r.l, 160);
-        // The 20bp chr1 segment is inside the overlap [60, 100), so R2's record
-        // for it survives nothing.
+        let out = plan(&alns, &r1_keeps());
+        assert_eq!(resolved(&out).l, 160);
         let gone: Vec<usize> = out.plans.iter().filter(|p| p.drop).map(|p| p.id).collect();
         assert!(!gone.is_empty(), "a fully consumed record must go: {:?}", out.plans);
         for id in gone {
@@ -2346,16 +1407,12 @@ mod tests {
     #[test]
     fn a_record_that_won_no_bases_is_still_clipped() {
         // Two records of one read can claim the same read bases, which is what
-        // an aligner does at a junction it split ambiguously. `build_end` picks
-        // one winner per base so the consensus has something definite to
-        // compare -- but the loser is still in the file, still carrying those
-        // bases, and if the read is the one giving up the overlap then the
-        // loser has to give them up too. Selecting records by whether they won
-        // anything would leave a wholly-contained record untouched and its copy
-        // of the overlap counted a second time.
+        // an aligner does at a junction it split ambiguously. `build_end` keeps
+        // one per base, but the loser is still in the file, still carrying
+        // those bases, and if the read is the one giving up the overlap then
+        // the loser has to give them up too.
         let mol = molecule(&[seg(0, 1000, true, A80)]);
         let base = sequence(&mol, 60, 60);
-        let l = 78;
 
         // A supplementary lying inside the primary's span, losing every base to
         // it on MAPQ, and reaching past the point where R1 gives up: e[5, 35).
@@ -2369,22 +1426,21 @@ mod tests {
             pos: 5000,
             cigar: cig(cigar),
             seq: vec![Seq::A; n],
-            qual: vec![30; n],
         };
 
         let mut alns = base.clone();
         alns.push(contained("5H30M25H", 30));
-        let out = plan(&alns, &Options { keep: Keep::R2, ..Default::default() });
-        assert_eq!(resolved(&out).l, l);
-        // R1 gives up fragment indices [l - 60, 60), so bases at e >= 18 go.
+        let out = plan(&alns, &r2_keeps());
+        assert_eq!(resolved(&out).l, 78);
+        // R1 gives up end indices 18 and up.
         let p = find(&out, 99);
-        assert_eq!(p.clip_back, (5..35).filter(|&e| e >= l - 60).count());
+        assert_eq!(p.clip_back, (5..35).filter(|&e| e >= 18).count());
         assert!(!p.drop, "part of it survives, so it is clipped not dropped");
 
         // And one lying wholly past that point is consumed entirely.
         let mut alns = base;
         alns.push(contained("20H30M10H", 30));
-        let out = plan(&alns, &Options { keep: Keep::R2, ..Default::default() });
+        let out = plan(&alns, &r2_keeps());
         let p = find(&out, 99);
         assert!(p.drop, "nothing of it survives: {p:?}");
         assert_eq!(p.clip_front + p.clip_back, 0, "dropped, not clipped to zero");
@@ -2398,7 +1454,7 @@ mod tests {
             seg(2, 9000, true, &A80[..70]),
         ]);
         let alns = sequence(&mol, 100, 100);
-        let out = plan(&alns, &Options { keep: Keep::R1, ..Default::default() });
+        let out = plan(&alns, &r1_keeps());
         for want_r1 in [true, false] {
             let ids: Vec<usize> =
                 alns.iter().filter(|a| a.is_r1 == want_r1).map(|a| a.id).collect();
@@ -2418,49 +1474,10 @@ mod tests {
     fn hard_clipping_is_available_but_not_the_default() {
         let mol = molecule(&[seg(0, 1000, true, A80)]);
         let alns = sequence(&mol, 60, 60);
-        let soft = plan(&alns, &Options { keep: Keep::R2, ..Default::default() });
+        let soft = plan(&alns, &r2_keeps());
         assert!(soft.plans.iter().all(|p| !p.hard_front && !p.hard_back));
-        let hard =
-            plan(&alns, &Options { keep: Keep::R2, hard_clip: true, ..Default::default() });
+        let hard = plan(&alns, &Options { hard_clip: true, ..r2_keeps() });
         assert!(hard.plans.iter().any(|p| p.hard_front || p.hard_back));
-    }
-
-    #[test]
-    fn a_terminal_indel_on_the_kept_end_is_clipped_away() {
-        let mol = molecule(&[seg(0, 1000, true, A80)]);
-        let mut alns = sequence(&mol, 60, 60);
-        let r1 = alns.iter().position(|a| a.is_r1).unwrap();
-        alns[r1].cigar = cig("57M3I");
-        let out = plan(&alns, &Options { keep: Keep::R1, ..Default::default() });
-        resolved(&out);
-        let p = find(&out, alns[r1].id);
-        assert!(p.clip_back >= 3, "the terminal insertion goes: {p:?}");
-        // And leaving it alone has to be possible, or the option is a lie.
-        let off = plan(
-            &alns,
-            &Options { keep: Keep::R1, clean_kept_3prime: false, ..Default::default() },
-        );
-        assert_eq!(find(&off, alns[r1].id).clip_back, 0);
-    }
-
-    #[test]
-    fn terminal_trim_finds_the_outermost_indel_within_the_window() {
-        assert_eq!(terminal_trim(&cig("3I"), 3), 3, "a terminal insertion");
-        assert_eq!(terminal_trim(&cig("2I5M"), 3), 2);
-        assert_eq!(terminal_trim(&cig("1M2D5M"), 3), 1, "a deletion just inside");
-        assert_eq!(terminal_trim(&cig("10M2D5M"), 3), 0, "and one safely away");
-        assert_eq!(terminal_trim(&cig("5S2I5M"), 3), 2, "measured from the alignment");
-        assert_eq!(terminal_trim(&cig("20M"), 3), 0);
-    }
-
-    #[test]
-    fn adapter_read_through_is_clipped_off_both_ends() {
-        // A molecule shorter than the reads. Everything past the fragment is
-        // adapter, and the span clamps are what keep the overlap the molecule's
-        // own length rather than something longer than the fragment.
-        assert_eq!(overlap_span(100, 150, 150), (0, 100), "the whole molecule");
-        assert_eq!(overlap_span(200, 150, 150), (50, 150));
-        assert_eq!(overlap_span(400, 150, 150), (0, 0), "no overlap at all");
     }
 
     // ---- reclip ------------------------------------------------------------
@@ -2545,13 +1562,12 @@ mod tests {
 
     #[test]
     fn a_second_pass_finds_nothing_left_to_do() {
-        // The discarded copy is soft-clipped, so it stops being an aligned
-        // column and stops generating candidates. Re-running is a no-op by
-        // construction rather than by a quality threshold.
+        // The discarded copy is soft-clipped, so it is no longer aligned and no
+        // longer pairable. Re-running is a no-op by construction.
         let mol = molecule(&[seg(0, 1000, true, A80)]);
         let alns = sequence(&mol, 60, 60);
-        let first = plan(&alns, &Options { keep: Keep::R1, ..Default::default() });
-        let r = resolved(&first);
+        let first = plan(&alns, &r1_keeps());
+        resolved(&first);
 
         let mut after = alns.clone();
         for p in &first.plans {
@@ -2561,16 +1577,9 @@ mod tests {
                 a.cigar = c;
                 a.pos = pos;
             }
-            for &(i, q) in &p.qual_set {
-                a.qual[i] = q;
-            }
         }
-        let second = plan(&after, &Options { keep: Keep::R1, ..Default::default() });
-        assert!(
-            matches!(second.verdict, Verdict::NoOverlap { .. }),
-            "the clipped copy no longer aligns: {:?} (was {r:?})",
-            second.verdict
-        );
+        let second = plan(&after, &r1_keeps());
+        assert_eq!(second.verdict, Verdict::NoOverlap);
         assert!(second.plans.iter().all(|p| p.is_empty()));
     }
 
@@ -2580,41 +1589,21 @@ mod tests {
     fn stats_accumulate_and_render_as_tidy_tsv() {
         let mut st = Stats::default();
         let mol = molecule(&[seg(0, 1000, true, A80)]);
-        st.add(&plan(&sequence(&mol, 60, 60), &Options::default()));
+        st.add(&plan(&sequence(&mol, 60, 60), &r1_keeps()));
         let far = molecule(&[seg(0, 1000, true, A80), seg(0, 9000, true, B80)]);
-        st.add(&plan(&sequence(&far, 40, 40), &Options::default()));
+        st.add(&plan(&sequence(&far, 40, 40), &r1_keeps()));
 
         assert_eq!(st.templates, 2);
         assert_eq!(st.resolved, 1);
         assert_eq!(st.no_overlap, 1);
-        assert_eq!(st.overlap_len.get(&42), Some(&1));
+        assert_eq!(st.totals.bases_clipped, 42);
 
         let tsv = st.to_tsv();
         let lines: Vec<&str> = tsv.lines().collect();
         assert_eq!(lines[0], "section\tkey\tvalue");
         assert!(lines.iter().all(|l| l.split('\t').count() == 3), "{tsv}");
         assert!(tsv.contains("counts\ttemplates\t2"), "{tsv}");
-        assert!(tsv.contains("fragment_len\t78\t1"), "{tsv}");
-        // Every refusal reason gets a row even at zero, so a reader can tell
-        // "none of these happened" from "this version does not count that".
-        for r in Reason::ALL {
-            assert!(tsv.contains(&format!("unresolved\t{}\t", r.as_str())), "{tsv}");
-        }
-    }
-
-    #[test]
-    fn rates_do_not_divide_by_zero() {
-        let tsv = Stats::default().to_tsv();
-        assert!(tsv.contains("rate_ppm\tmismatch_of_compared\t0"), "{tsv}");
-        assert!(tsv.contains("rate_ppm\tresolved_of_templates\t0"), "{tsv}");
-    }
-
-    #[test]
-    fn a_single_ended_template_is_left_alone() {
-        let mol = molecule(&[seg(0, 1000, true, A80)]);
-        let alns: Vec<Aln> = sequence(&mol, 60, 60).into_iter().filter(|a| a.is_r1).collect();
-        let out = plan(&alns, &Options::default());
-        assert!(out.plans.iter().all(|p| p.is_empty()));
+        assert!(tsv.contains("counts\tbases_clipped\t42"), "{tsv}");
     }
 }
 
@@ -2638,105 +1627,77 @@ mod fuzz {
         }
     }
 
-    /// Sequence a few thousand random molecules and insist the fragment length
-    /// comes back.
-    ///
-    /// This is the claim the whole module rests on: that a molecule's own
-    /// length and the bases it was observed twice at can be recovered from
-    /// nothing but the alignments, for any number of segments, on any contigs,
-    /// entered in either direction, at any read lengths. Hand-written cases
-    /// cover the shapes someone thought of; this covers the ones nobody did.
-    #[test]
-    fn random_molecules_round_trip_through_the_estimator() {
-        let mut rng = Rng(0x5EED_1234_ABCD_0001);
-        let (mut resolved_n, mut overlapping) = (0usize, 0usize);
-
-        for _ in 0..3000 {
-            let nseg = 1 + rng.below(3);
-            let mut segs = Vec::new();
-            let mut used = 0usize;
-            for _ in 0..nseg {
-                let len = 15 + rng.below(45);
-                let tid = rng.below(3) as i32;
-                let pos = 1000 + 500 * rng.below(20) as i64;
-                let fwd = rng.below(2) == 0;
-                segs.push((tid, pos, fwd, len));
-                used += len;
-            }
-            let mol = random_molecule(&segs, &mut || rng.below(4));
-            let l = mol.len();
-            assert_eq!(l, used);
-            let len1 = 20 + rng.below(l.max(2));
-            let len2 = 20 + rng.below(l.max(2));
-            let alns = sequence(&mol, len1, len2);
-            if alns.iter().all(|a| a.is_r1) || alns.iter().all(|a| !a.is_r1) {
-                continue;
-            }
-
-            let out = plan(&alns, &Options::default());
-            let (lo, hi) = overlap_span(l, len1.min(l), len2.min(l));
-            let truth = hi - lo;
-            if truth >= Options::default().min_overlap {
-                overlapping += 1;
-            }
-
-            match out.verdict {
-                Verdict::Resolved(r) => {
-                    resolved_n += 1;
-                    assert_eq!(r.l, l, "wrong fragment length for {segs:?} at {len1}/{len2}");
-                    assert_eq!(r.overlap, truth, "wrong overlap for {segs:?}");
-                    assert_eq!(
-                        r.mismatches, 0,
-                        "perfect data must not disagree with itself: {segs:?}"
-                    );
-                }
-                Verdict::NoOverlap { .. } => assert!(
-                    truth < Options::default().min_overlap || truth <= 8,
-                    "a {truth}-base overlap was missed entirely: {segs:?} at {len1}/{len2}"
-                ),
-                // A refusal is always safe. It must not be the norm.
-                Verdict::Unresolved { .. } => {}
-            }
-        }
-        assert!(overlapping > 300, "the generator produced too few overlaps: {overlapping}");
-        let rate = resolved_n as f32 / overlapping as f32;
-        // Currently 1.0: every overlap the geometry says exists is recovered.
-        // The slack is so that tightening a default cannot fail the suite for a
-        // handful of templates it was meant to refuse.
-        assert!(rate > 0.95, "only {resolved_n} of {overlapping} overlaps resolved");
-    }
-
-    /// Whatever else happens, the tool may not invent coverage.
-    ///
-    /// Every molecule base that both ends observed must end up counted once:
-    /// the discarded copy is clipped, and the kept copy is not.
-    #[test]
-    fn no_molecule_base_survives_twice() {
-        let mut rng = Rng(0xC0FF_EE00_1357_9BDF);
-        for _ in 0..1500 {
-            let nseg = 1 + rng.below(3);
-            let mut segs = Vec::new();
-            for _ in 0..nseg {
-                segs.push((
+    /// A random molecule of one to three segments, and read lengths for it.
+    fn random_case(rng: &mut Rng) -> (Vec<(i32, i64, bool, usize)>, Vec<Site>, usize, usize) {
+        let nseg = 1 + rng.below(3);
+        let segs: Vec<(i32, i64, bool, usize)> = (0..nseg)
+            .map(|_| {
+                (
                     rng.below(3) as i32,
                     1000 + 500 * rng.below(20) as i64,
                     rng.below(2) == 0,
                     15 + rng.below(45),
-                ));
+                )
+            })
+            .collect();
+        let mol = random_molecule(&segs, &mut || rng.below(4));
+        let l = mol.len();
+        let (len1, len2) = (20 + rng.below(l.max(2)), 20 + rng.below(l.max(2)));
+        (segs, mol, len1, len2)
+    }
+
+    /// Sequence a few thousand random molecules, each visiting every locus
+    /// once, and insist the clip starts exactly at the copy of R1's last base.
+    #[test]
+    fn random_molecules_are_clipped_exactly() {
+        let mut rng = Rng(0x5EED_1234_ABCD_0001);
+        let mut overlapping = 0usize;
+        for _ in 0..3000 {
+            let (segs, mol, len1, len2) = random_case(&mut rng);
+            let mut loci: Vec<(i32, i64)> = segs.iter().map(|s| (s.0, s.1)).collect();
+            loci.sort_unstable();
+            loci.dedup();
+            if loci.len() < segs.len() {
+                continue; // a locus read twice: see the known limits
             }
-            let mol = random_molecule(&segs, &mut || rng.below(4));
-            let l = mol.len();
-            let (len1, len2) = (20 + rng.below(l.max(2)), 20 + rng.below(l.max(2)));
             let alns = sequence(&mol, len1, len2);
             if alns.iter().all(|a| a.is_r1) || alns.iter().all(|a| !a.is_r1) {
                 continue;
             }
+            let l = mol.len();
             let out = plan(&alns, &Options::default());
-            let Verdict::Resolved(r) = out.verdict else { continue };
+            if len1.min(l) + len2.min(l) > l {
+                overlapping += 1;
+                let r = match out.verdict {
+                    Verdict::Resolved(r) => r,
+                    ref v => panic!("an overlap was missed: {v:?} for {segs:?} at {len1}/{len2}"),
+                };
+                assert_eq!(r.l, l, "wrong fragment length for {segs:?} at {len1}/{len2}");
+                assert_eq!(r.overlap, len2 - l.saturating_sub(len1), "wrong clip for {segs:?}");
+            } else {
+                assert_eq!(out.verdict, Verdict::NoOverlap, "an overlap was invented: {segs:?}");
+            }
+        }
+        assert!(overlapping > 300, "the generator produced too few overlaps: {overlapping}");
+    }
+
+    /// Whatever else happens, the tool may not leave a fragment base counted
+    /// twice. This one includes molecules that read a locus twice.
+    #[test]
+    fn no_molecule_base_survives_twice() {
+        let mut rng = Rng(0xC0FF_EE00_1357_9BDF);
+        for _ in 0..1500 {
+            let (segs, mol, len1, len2) = random_case(&mut rng);
+            let alns = sequence(&mol, len1, len2);
+            if alns.iter().all(|a| a.is_r1) || alns.iter().all(|a| !a.is_r1) {
+                continue;
+            }
+            let l = mol.len();
+            let out = plan(&alns, &Options::default());
 
             // Apply the clips, then ask how many aligned bases each fragment
             // index still has.
-            let mut seen = vec![0u8; r.l];
+            let mut seen = vec![0u8; l];
             for a in &alns {
                 let p = out.plans.iter().find(|p| p.id == a.id).unwrap();
                 if p.drop {
@@ -2749,19 +1710,14 @@ mod fuzz {
                         continue;
                     }
                     let e = survivor.end_index(s);
-                    let f = if a.is_r1 { e } else { r.l.wrapping_sub(1).wrapping_sub(e) };
-                    if f < r.l {
+                    let f = if a.is_r1 { e } else { l.wrapping_sub(1).wrapping_sub(e) };
+                    if f < l {
                         seen[f] += 1;
                     }
                 }
             }
-            let (lo, hi) = overlap_span(r.l, len1.min(l), len2.min(l));
-            for f in lo..hi {
-                assert!(
-                    seen[f] <= 1,
-                    "fragment index {f} survived {} times for {segs:?}",
-                    seen[f]
-                );
+            for (f, n) in seen.iter().enumerate() {
+                assert!(*n <= 1, "fragment index {f} survived {n} times for {segs:?}");
             }
         }
     }
@@ -2777,7 +1733,7 @@ mod terminology_check {
     fn q_indexes_seq_in_ascending_reference_order_and_h_clips_the_low_side() {
         let mk = |rev: bool, cigar: &str, n: usize| Aln {
             id: 0, is_r1: true, is_reverse: rev, is_supplementary: true, mapq: 60,
-            tid: 0, pos: 500, cigar: cig(cigar), seq: vec![Seq::A; n], qual: vec![30; n],
+            tid: 0, pos: 500, cigar: cig(cigar), seq: vec![Seq::A; n],
         };
         // Forward: ascending coordinate runs with the read, so the hard clip
         // sits before the read's 5' end and q counts forward from there.
