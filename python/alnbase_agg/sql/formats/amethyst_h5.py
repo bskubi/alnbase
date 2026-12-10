@@ -85,6 +85,36 @@ if orphans:
         f"positions without saying so."
     )
 
+# The blocks in ranges of about a twentieth of the sites each, in block order.
+# One query sorting every site spilled about six times the hit tables to disk
+# in single-cell data; a range's sort holds its share. Each range reads the
+# stored table once. `amethyst_ranges` sets how many; 1 is the one query.
+RANGES = int(var("amethyst_ranges", 20))
+sizes = con.execute(
+    "SELECT block, count(*) FROM stored_sites "
+    "WHERE relation = getvariable('relation') AND den > 0 "
+    "GROUP BY block ORDER BY block"
+).fetchall()
+share = max(1, -(-sum(n for _, n in sizes) // RANGES))
+block_ranges, first, held = [], None, 0
+for block, n in sizes:
+    first = block if first is None else first
+    held += n
+    if held >= share:
+        block_ranges.append((first, block))
+        first, held = None, 0
+if first is not None:
+    block_ranges.append((first, sizes[-1][0]))
+
+
+def sorted_blocks():
+    """`(key, table)` per block, every block in order, read a range at a time."""
+    for first, last in block_ranges:
+        con.execute("SET VARIABLE amethyst_first = $a", {"a": first})
+        con.execute("SET VARIABLE amethyst_last = $b", {"b": last})
+        yield from groups(arrow_reader(con.execute(SQL)), ["block"])
+
+
 written = 0
 # Append, because an Amethyst file holds a group per context and a run writing
 # both CG and CH reads this file twice. The context group is replaced rather
@@ -99,7 +129,7 @@ with h5py.File(out, "a") as h5:
         # what `h5/handles.py:43-56` reads back and decodes.
         h5.create_dataset("metadata/version", data=VERSION)
 
-    for (block,), table in groups(arrow_reader(con.execute(SQL)), ["block"]):
+    for (block,), table in sorted_blocks():
         longest = pc.max(pc.utf8_length(table.column("chr"))).as_py() or 0
         width = max(CHR_MIN_WIDTH, longest)
         dtype = [(f, f"S{width}" if f == "chr" else k) for f, k in OBSERVATIONS_V2]
@@ -119,5 +149,8 @@ with h5py.File(out, "a") as h5:
             compression_opts=4,
         )
         written += 1
+
+con.execute("RESET VARIABLE amethyst_first")
+con.execute("RESET VARIABLE amethyst_last")
 
 print(f"{out}: {written} block(s) under /{context}")

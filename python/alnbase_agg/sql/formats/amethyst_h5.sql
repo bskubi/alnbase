@@ -51,6 +51,12 @@ SELECT s.block,
 FROM stored_sites s JOIN contigs k ON k.name = s.contig
 WHERE s.relation = getvariable('relation')
   AND s.den > 0
-ORDER BY s.block, k.i, s.refr_pos;
+  -- The Python half reads a range of blocks at a time, so that a sort holds a
+  -- share of the sites and not all of them. Unset reads every block.
+  AND (getvariable('amethyst_first') IS NULL OR s.block >= getvariable('amethyst_first'))
+  AND (getvariable('amethyst_last') IS NULL OR s.block <= getvariable('amethyst_last'))
+ORDER BY s.block, k.i, s.refr_pos, s.strand;
+-- The strand last, so that two rows at one position (a relation counted per
+-- strand, covered on both) come in the same order in every run.
 -- An inner join on purpose: a contig the reference index does not name means a
 -- different assembly, and the Python half refuses to write if the join lost rows.
