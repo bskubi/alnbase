@@ -10,8 +10,8 @@
 -- never `site_relation` directly. `site_relation` is a view: counting the sites
 -- and then grouping or sorting them in the same query made DuckDB run out of
 -- memory on single-cell data, which has about one site per call, at about the
--- size of the hit tables. Each step alone spills to disk and finishes, so the
--- count is stored first and the format reads the table.
+-- size of the hit tables. So the count is stored first and the format reads
+-- the table.
 --
 -- The table is in the run's database, which `alnbase-agg run` and
 -- `alnbase_agg.connect()` keep in a file: DuckDB spills a table in a file, not
@@ -24,7 +24,12 @@
 -- without any error. `site_relation` itself is left as it is, so a script can
 -- read several formats, each with its own relations.
 
-CREATE OR REPLACE TABLE stored_sites AS
-SELECT * FROM site_relation
-WHERE getvariable('store_relations') IS NULL
-   OR list_contains(getvariable('store_relations'), relation);
+-- One contig at a time (lib/store_sites.py). DuckDB splits a count that does
+-- not fit in memory into at most 256 parts and must hold a whole part in memory
+-- to finish it. With about one site per call a part is that share of the hits,
+-- and several are finished at once, so a run of ten billion calls ran out of
+-- memory at 48 GB. Counted per contig, a part is 256 times smaller than the
+-- contig's calls. Each contig reads the hits again, but only that contig's rows.
+
+CREATE OR REPLACE TABLE stored_sites AS SELECT * FROM site_relation LIMIT 0;
+.python lib/store_sites.py

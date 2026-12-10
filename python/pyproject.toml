@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "alnbase-agg"
-version = "0.9.0"
+version = "0.9.1"
 description = "Aggregate alnbase hit tables with DuckDB, where a run is a SQL script"
 requires-python = ">=3.11"
 license = "MIT"
@@ -42,7 +42,7 @@ include = ["alnbase_agg*"]
 # than found as a module on purpose: it is run by `.python`, not imported, and
 # making it importable would invite somebody to import it for a side effect.
 [tool.setuptools.package-data]
-alnbase_agg = ["sql/*.sql", "sql/lib/*.sql", "sql/formats/*.sql", "sql/formats/*.py"]
+alnbase_agg = ["sql/*.sql", "sql/lib/*.sql", "sql/lib/*.py", "sql/formats/*.sql", "sql/formats/*.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
