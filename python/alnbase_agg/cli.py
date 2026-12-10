@@ -25,6 +25,7 @@ import click
 import duckdb
 
 from . import script as scriptlib
+from .database import session
 from .script import SQL_DIR, ScriptError
 
 
@@ -55,8 +56,9 @@ def main() -> None:
               type=click.Path(exists=True, file_okay=False, path_type=Path),
               help="Another directory to resolve `.read` against. Repeatable.")
 @click.option("--db", metavar="PATH",
-              help="Run against a persistent database instead of memory, so the "
-                   "views survive the run and can be queried afterwards.")
+              help="Keep the run's database in this file, so the views survive the run "
+                   "and can be queried afterwards. Default: a file in --temp-dir, "
+                   "removed when the run ends.")
 @click.option("-v", "--verbose", is_flag=True,
               help="Print every directive followed and every statement executed.")
 @click.option("-q", "--quiet", is_flag=True,
@@ -71,27 +73,28 @@ def main() -> None:
               help="Where DuckDB spills. Default: .tmp in the working directory.")
 def run(script: Path, settings, include, db, verbose, quiet, threads, memory_limit, temp_dir) -> None:
     """Execute a run script."""
-    con = duckdb.connect(db or ":memory:")
-    # Before the script, so no statement of it runs under the defaults.
-    for name, value in (("threads", threads), ("memory_limit", memory_limit),
-                        ("temp_directory", temp_dir)):
-        if value is not None:
-            con.execute(f"SET {name} = ?", [value])
-    # The trace goes to stderr and results to stdout, so a script whose QC
-    # queries are the point can be redirected without the trace in the file.
-    trace = (lambda line: click.echo(line, err=True)) if verbose else None
-    show = None if quiet else (lambda text: click.echo(text + "\n"))
-    try:
-        scriptlib.run(
-            con,
-            script,
-            include=(*include, SQL_DIR),
-            values=_values(settings),
-            trace=trace,
-            show=show,
-        )
-    except ScriptError as exc:
-        raise SystemExit(f"alnbase-agg: {exc}")
+    # A file, not memory: DuckDB spills a table in a file and not one in memory
+    # (database.py).
+    with session(db, temp_dir) as con:
+        # Before the script, so no statement of it runs under the defaults.
+        for name, value in (("threads", threads), ("memory_limit", memory_limit)):
+            if value is not None:
+                con.execute(f"SET {name} = ?", [value])
+        # The trace goes to stderr and results to stdout, so a script whose QC
+        # queries are the point can be redirected without the trace in the file.
+        trace = (lambda line: click.echo(line, err=True)) if verbose else None
+        show = None if quiet else (lambda text: click.echo(text + "\n"))
+        try:
+            scriptlib.run(
+                con,
+                script,
+                include=(*include, SQL_DIR),
+                values=_values(settings),
+                trace=trace,
+                show=show,
+            )
+        except ScriptError as exc:
+            raise SystemExit(f"alnbase-agg: {exc}")
 
 
 @main.command()

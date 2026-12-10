@@ -25,9 +25,11 @@
 --                            positions. Default 0, which drops nothing.
 --
 -- WHAT "COV" MEANS IN EACH COLUMN, WHICH IS NOT THE SAME THING TWICE
--- Column 2 counts *calls* across every relation the run declares -- how much
--- data the block produced. Columns 3 and 5 count *distinct positions* covered,
--- which is what premethyst and sciMETv2 mean by `CG_Cov`. A block covering one
+-- Column 2 counts *calls* in every relation the run declares -- how much
+-- data the block produced. Each call counts once, also when the relations
+-- overlap, as an mCH declared beside mCHG and mCHH does. Columns 3 and 5
+-- count *distinct positions* covered, which is what premethyst and sciMETv2
+-- mean by `CG_Cov`. A block covering one
 -- CG twenty times contributes 20 to the first and 1 to the second.
 --
 -- premethyst's own file has ten columns: four more counting fragments, pairs,
@@ -35,21 +37,43 @@
 -- than site accounting, and a run that wants them adds them here from
 -- `read_relation`, which still holds one row per read.
 
+-- The two relations' sites, counted once into a table (lib/store_sites.sql).
+SET VARIABLE store_relations = [getvariable('cg_relation'), getvariable('ch_relation')];
+.read lib/store_sites.sql
+
 COPY (
-  WITH b AS (SELECT *, relation = getvariable('cg_relation') AS cg,
-                       relation = getvariable('ch_relation') AS ch
-             FROM block_summary)
+  -- Calls, counted from the calls: a call counts once however many declared
+  -- relations it falls in. Summing the relations' denominators would count an
+  -- mCHG call again under an mCH that includes it.
+  WITH calls AS (
+    SELECT block, count(*) AS all_calls
+    FROM resolved
+    WHERE name IN (SELECT name FROM relation_names WHERE in_total)
+    GROUP BY block
+  ), s AS (
+    SELECT block, num, den,
+           relation = getvariable('cg_relation') AS cg,
+           relation = getvariable('ch_relation') AS ch
+    FROM stored_sites
+    WHERE den > 0
+  ), b AS (
+    -- sum(1), not count(*): a block with no CG site gets an empty field, not 0.
+    SELECT block,
+           sum(1) FILTER (WHERE cg) AS cg_cov, sum(num) FILTER (WHERE cg) AS cg_num,
+           sum(den) FILTER (WHERE cg) AS cg_den,
+           sum(1) FILTER (WHERE ch) AS ch_cov, sum(num) FILTER (WHERE ch) AS ch_num,
+           sum(den) FILTER (WHERE ch) AS ch_den
+    FROM s
+    GROUP BY block
+  )
   SELECT block,
-         sum(den)                                                                 AS all_calls,
-         sum(sites) FILTER (WHERE cg)                                             AS cg_cov,
-         printf('%.2f', 100.0 * sum(num) FILTER (WHERE cg)
-                        / nullif(sum(den) FILTER (WHERE cg), 0))                  AS cg_pct,
-         sum(sites) FILTER (WHERE ch)                                             AS ch_cov,
-         printf('%.2f', 100.0 * sum(num) FILTER (WHERE ch)
-                        / nullif(sum(den) FILTER (WHERE ch), 0))                  AS ch_pct
-  FROM b
-  GROUP BY block
-  HAVING coalesce(sum(sites) FILTER (WHERE cg), 0) >= coalesce(getvariable('min_sites'), 0)
+         all_calls,
+         cg_cov,
+         printf('%.2f', 100.0 * cg_num / nullif(cg_den, 0))                       AS cg_pct,
+         ch_cov,
+         printf('%.2f', 100.0 * ch_num / nullif(ch_den, 0))                       AS ch_pct
+  FROM calls LEFT JOIN b USING (block)
+  WHERE coalesce(cg_cov, 0) >= coalesce(getvariable('min_sites'), 0)
   ORDER BY block
 ) TO (getvariable('out')) (FORMAT csv, DELIMITER E'\t', HEADER false);
 -- `nullif(..., 0)` rather than a guard in the WHERE: a block with CG coverage

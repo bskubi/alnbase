@@ -20,8 +20,12 @@
 --   out           the path to write.
 --   compression   passed through to DuckDB. Default is DuckDB's own (snappy).
 
+-- Every relation's sites, counted once into a table (lib/store_sites.sql).
+SET VARIABLE store_relations = NULL::VARCHAR[];
+.read lib/store_sites.sql
+
 COPY (
-  SELECT * FROM site_relation
+  SELECT * FROM stored_sites
   WHERE den > 0
   ORDER BY block, contig, refr_pos, relation
 ) TO (getvariable('out'))

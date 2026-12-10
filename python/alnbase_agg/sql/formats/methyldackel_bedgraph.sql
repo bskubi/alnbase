@@ -34,6 +34,10 @@
 -- first, which is a display directive rather than data and cannot be part of a
 -- COPY. A diff against MethylDackel's own output skips its first line.
 
+-- The sites this file writes, counted once into a table (lib/store_sites.sql).
+SET VARIABLE store_relations = [getvariable('relation')];
+.read lib/store_sites.sql
+
 COPY (
   SELECT contig,
          pos0(refr_pos)                                       AS start,
@@ -41,7 +45,7 @@ COPY (
          floor(100.0 * sum(num) / sum(den))::INTEGER          AS percent,
          sum(num)                                             AS methylated,
          sum(den) - sum(num)                                  AS unmethylated
-  FROM site_relation
+  FROM stored_sites
   WHERE relation = getvariable('relation')
   GROUP BY contig, refr_pos
   HAVING sum(den) >= coalesce(getvariable('min_depth'), 1)

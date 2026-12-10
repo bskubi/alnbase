@@ -10,9 +10,9 @@ single table.
 The pieces are importable, so an analysis can stop at a relation rather than a
 file:
 
-    import duckdb, alnbase_agg as aa
+    import alnbase_agg as aa
 
-    con = duckdb.connect()
+    con = aa.connect()      # a database file, so large tables can spill
     aa.run_script(con, "run.sql", values={"hits": "calls_*_*.parquet"})
     df = con.execute("SELECT * FROM site_relation").df()
 
@@ -22,12 +22,14 @@ per block -- and `verify_reference` is the coordinate check, which needs no
 script at all.
 """
 
+from .database import connect  # noqa: F401
 from .manifest import Contig, Manifest, ManifestError  # noqa: F401
 from .script import SQL_DIR, ScriptError, expand, parse_value  # noqa: F401
 from .script import run as run_script  # noqa: F401
 from .stream import NotGrouped, arrow_reader, check_sorted, groups  # noqa: F401
 
 __all__ = [
+    "connect",
     "Contig",
     "Manifest",
     "ManifestError",

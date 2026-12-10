@@ -183,3 +183,21 @@ def test_run_applies_the_duckdb_limits_before_the_script(tmp_path):
     assert threads == "2"
     assert memory == "953.6 MiB"          # 1GB, as DuckDB reports it
     assert temp == str(tmp_path / "spill")
+
+
+def test_run_keeps_its_database_in_a_file_and_removes_it(tmp_path):
+    """A table in a file can be spilled; one in memory cannot. The file goes when the run ends."""
+    from click.testing import CliRunner
+    from alnbase_agg.cli import main
+
+    script = tmp_path / "file.sql"
+    script.write_text(
+        "COPY (SELECT path IS NOT NULL AS on_disk FROM duckdb_databases() WHERE database_name = current_database())\n"
+        "  TO (getvariable('out')) (HEADER false);\n")
+    out = tmp_path / "file.csv"
+    spill = tmp_path / "spill"
+    result = CliRunner().invoke(main, ["run", "-q", str(script), "-s", f"out={out}", "--temp-dir", str(spill)])
+    assert result.exit_code == 0, result.output
+    assert out.read_text().strip() == "true"
+    assert list(spill.glob("alnbase-agg-*")) == []
+

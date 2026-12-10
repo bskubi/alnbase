@@ -35,6 +35,10 @@
 -- information we have; the spec wants all nine BED columns present, so they
 -- are filled rather than omitted.
 
+-- The sites this file writes, counted once into a table (lib/store_sites.sql).
+SET VARIABLE store_relations = [getvariable('relation')];
+.read lib/store_sites.sql
+
 COPY (
   SELECT contig,
          pos0(refr_pos)                                    AS start,
@@ -47,7 +51,7 @@ COPY (
          '0,0,0'                                           AS "itemRgb",
          sum(den)                                          AS coverage,
          printf('%.2f', 100.0 * sum(num) / sum(den))       AS percent
-  FROM site_relation
+  FROM stored_sites
   WHERE relation = getvariable('relation')
   GROUP BY contig, refr_pos, strand
   HAVING sum(den) >= coalesce(getvariable('min_depth'), 1)

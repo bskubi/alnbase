@@ -55,6 +55,24 @@ SELECT CASE WHEN count(*) > 0 THEN 'ok'
 FROM relation
 WHERE regexp_matches(relation, '^C[ACGT]{2}$');
 
+-- One line per cytosine and relation, so two trinucleotide relations that count
+-- the same query name would write a cytosine twice, under two contexts. Refused
+-- rather than written.
+SELECT CASE WHEN count(*) > 0
+            THEN error('formats/cgmap.sql: query name(s) ' || string_agg(name, ', ')
+                       || ' count toward more than one trinucleotide relation, so '
+                       || 'their cytosines would be written once per relation. '
+                       || 'Give each query name to one trinucleotide.')
+            ELSE 'ok' END
+FROM (SELECT name FROM relation_names
+      WHERE in_total AND regexp_matches(relation, '^C[ACGT]{2}$')
+      GROUP BY name HAVING count(DISTINCT relation) > 1);
+
+-- The trinucleotide relations' sites, counted once into a table (lib/store_sites.sql).
+SET VARIABLE store_relations = (SELECT list(relation) FROM relation
+                                WHERE regexp_matches(relation, '^C[ACGT]{2}$'));
+.read lib/store_sites.sql
+
 -- The level as Python's str() prints a float: '1.0' and '0.5', never '1'.
 CREATE OR REPLACE MACRO py_str(x) AS
   CASE WHEN x = floor(x) THEN printf('%.1f', x) ELSE printf('%.15g', x) END;
@@ -70,7 +88,7 @@ COPY (
          py_str(round_even(sum(num) * 1.0 / sum(den), 2))    AS level,
          sum(num)                                             AS mC,
          sum(den)                                             AS total
-  FROM site_relation
+  FROM stored_sites
   WHERE regexp_matches(relation, '^C[ACGT]{2}$')
   GROUP BY contig, refr_pos, strand, relation
   HAVING sum(den) >= coalesce(getvariable('min_depth'), 1)

@@ -209,6 +209,27 @@ def test_cgmap_refuses_a_relation_that_is_not_a_trinucleotide(con, write, hits):
     assert "trinucleotide" in str(exc.value)
 
 
+def test_cgmap_refuses_a_query_name_in_two_trinucleotides(con, write, hits):
+    """It would write the cytosine once per relation, under two contexts."""
+    path = write(
+        SRC + """
+CREATE OR REPLACE VIEW measure (measure, name, category) AS VALUES
+  ('CGA', 'CG', 'methylated'), ('CGA', 'TG', 'unmethylated'),
+  ('CGC', 'CG', 'methylated'), ('CGC', 'TG', 'unmethylated');
+CREATE OR REPLACE VIEW relation (relation, measure, main, other) AS VALUES
+  ('CGA', 'CGA', ['methylated'], ['unmethylated']),
+  ('CGC', 'CGC', ['methylated'], ['unmethylated']);
+"""
+        + "\n.read lib/filters.sql\n"
+        "CREATE OR REPLACE VIEW resolved AS SELECT * FROM src;\n"
+        ".read lib/count_sites.sql\n"
+        ".read formats/cgmap.sql\n"
+    )
+    with pytest.raises(Exception) as exc:
+        scriptlib.run(con, path, values={"hits": hits, "out": "/dev/null"})
+    assert "more than one trinucleotide" in str(exc.value)
+
+
 def test_cgmap_level_keeps_pythons_trailing_zero(con, write, hits, tmp_path):
     """`str(round(1.0, 2))` is '1.0', not '1'."""
     out = tmp_path / "s.CGmap"
@@ -240,6 +261,55 @@ def test_cellinfo(con, write, hits, tmp_path):
         ["cellA", "5", "2", "50.00", "3", "33.33"],
         ["cellB", "4", "1", "50.00", "2", "50.00"],
     ]
+
+
+# The fixture's CH calls declared three ways at once: mCHG and mCHH, and mCH
+# over both. Every CH call falls in two relations.
+OVERLAPPING_MEASURES = """
+CREATE OR REPLACE VIEW measure (measure, name, category) AS VALUES
+  ('mCG', 'CG',  'methylated'), ('mCG', 'TG',  'unmethylated'),
+  ('mCH', 'CHG', 'methylated'), ('mCH', 'CHH', 'methylated'),
+  ('mCH', 'THG', 'unmethylated'), ('mCH', 'THH', 'unmethylated'),
+  ('mCHG', 'CHG', 'methylated'), ('mCHG', 'THG', 'unmethylated'),
+  ('mCHH', 'CHH', 'methylated'), ('mCHH', 'THH', 'unmethylated');
+
+CREATE OR REPLACE VIEW relation (relation, measure, main, other) AS VALUES
+  ('mCG', 'mCG', ['methylated'], ['unmethylated']),
+  ('mCH', 'mCH', ['methylated'], ['unmethylated']),
+  ('mCHG', 'mCHG', ['methylated'], ['unmethylated']),
+  ('mCHH', 'mCHH', ['methylated'], ['unmethylated']);
+"""
+
+
+def test_cellinfo_counts_each_call_once_when_relations_overlap(con, write, hits, tmp_path):
+    """The same file as with mCG and mCH alone: all_calls counts calls, not relations."""
+    out = tmp_path / "s.cellInfo.txt"
+    path = write(
+        PIPELINE.replace(MEASURES, OVERLAPPING_MEASURES)
+        + MERGE + "SET VARIABLE cg_relation = 'mCG';\n"
+                  "SET VARIABLE ch_relation = 'mCH';\n"
+                  ".read formats/cellinfo.sql\n"
+    )
+    scriptlib.run(con, path, values={"hits": hits, "out": str(out)})
+    assert lines(out) == [
+        ["cellA", "5", "2", "50.00", "3", "33.33"],
+        ["cellB", "4", "1", "50.00", "2", "50.00"],
+    ]
+
+
+def test_formats_in_one_script_match_separate_runs(con, write, hits, tmp_path):
+    """Each format stores its own relations' sites, so a second one is not handed the first's."""
+    import duckdb
+
+    both = {r: tmp_path / f"both.{r}.bedGraph" for r in ("mCG", "mCH")}
+    run(con, write, hits, MERGE + "".join(
+        f"SET VARIABLE relation = '{r}';\nSET VARIABLE out = '{o}';\n.read formats/bedgraph.sql\n"
+        for r, o in both.items()))
+    for r, o in both.items():
+        alone = tmp_path / f"alone.{r}.bedGraph"
+        run(duckdb.connect(), write, hits, MERGE + ".read formats/bedgraph.sql\n",
+            relation=r, out=str(alone))
+        assert o.read_text() == alone.read_text() != ""
 
 
 def test_block_summary_counts_positions_not_calls(con, write, hits):

@@ -38,13 +38,17 @@
 -- a percentage: `R/diff.R:297` explicitly drops the column when it finds one.
 -- So it is not computed here.
 
+-- The sites this file writes, counted once into a table (lib/store_sites.sql).
+SET VARIABLE store_relations = [getvariable('relation')];
+.read lib/store_sites.sql
+
 CREATE OR REPLACE VIEW amethyst AS
 SELECT s.block,
        s.contig          AS chr,
        pos1(s.refr_pos)    AS pos,
        s.num::BIGINT       AS c,
        (s.den - s.num)::BIGINT AS t
-FROM site_relation s JOIN contigs k ON k.name = s.contig
+FROM stored_sites s JOIN contigs k ON k.name = s.contig
 WHERE s.relation = getvariable('relation')
   AND s.den > 0
 ORDER BY s.block, k.i, s.refr_pos;

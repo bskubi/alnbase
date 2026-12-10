@@ -979,9 +979,9 @@ class Run:
         from alnbase_agg import script
 
         if con is None:
-            import duckdb
+            from alnbase_agg.database import connect
 
-            con = duckdb.connect()
+            con = connect()
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "run.sql"
             path.write_text(self.sql())

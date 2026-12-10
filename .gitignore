@@ -25,3 +25,6 @@ amethyst_facet.log
 
 # Obsidian vault settings for editing docs/.
 docs/.obsidian/
+
+# DuckDB's spill directory, and the database file `alnbase-agg run` keeps there.
+.tmp/

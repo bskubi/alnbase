@@ -86,6 +86,17 @@
 -- possible relation and normally declares it under the measure's own name,
 -- which is why the common case never mentions relations at all.
 --
+-- RELATIONS MAY OVERLAP
+--
+-- Declare whichever you want: mCHG and mCHH, and also mCH over both, puts
+-- every CH call in two relations. Each relation's own numbers are exact, since
+-- each counts its own calls. What is wrong is adding numbers across relations:
+-- summing mCHG, mCHH and mCH counts every CH call twice. A total over several
+-- relations is a count of the calls that fall in any of them, made from the
+-- calls (`resolved`), as formats/cellinfo.sql does for its call count. A
+-- format that writes one line per relation refuses relations that share a
+-- query name, as formats/cgmap.sql does.
+--
 -- WHAT THIS FILE GIVES BACK
 --
 --   read_category, block_category   one row per category: how many hits
